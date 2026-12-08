@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Save, Loader2, CheckCircle2, StickyNote } from 'lucide-react';
 import { buildApiHeaders, getApiUrl } from '../api';
@@ -17,18 +17,23 @@ export function NotesPanel({ candidateId, initialNotes = '', onUpdateNotes }: No
   const [isSaved, setIsSaved] = useState(false);
   const apiUrl = getApiUrl();
 
+  useEffect(() => {
+    setNotes(initialNotes);
+    setIsSaved(false);
+  }, [candidateId, initialNotes]);
+
   const handleSave = async () => {
     setIsSaving(true);
     try {
-      // API call to save notes
       const response = await fetch(`${apiUrl}/api/save-note`, {
         method: 'POST',
         headers: buildApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ candidate_id: candidateId, notes }),
       });
-      
+
       if (!response.ok) {
-        throw new Error('Failed to save notes');
+        const err = await response.json().catch(() => ({ detail: 'Failed to save notes' }));
+        throw new Error(err.detail || 'Failed to save notes');
       }
 
       onUpdateNotes(notes);
@@ -49,12 +54,15 @@ export function NotesPanel({ candidateId, initialNotes = '', onUpdateNotes }: No
             <StickyNote className="w-5 h-5 text-emerald-400 text-glow-emerald" />
             Private Notes
           </h3>
-          <span className="text-[10px] font-bold tracking-wider text-stone-500 bg-stone-900/50 border border-stone-850 px-3 py-1 rounded-full uppercase">Internal Only</span>
+          <span className="text-[10px] font-bold tracking-wider text-stone-500 bg-stone-900/50 border border-stone-850 px-3 py-1 rounded-full uppercase">
+            Internal Only · {notes.length}/10000
+          </span>
         </div>
-        
+
         <div className="flex-1 flex flex-col">
           <textarea
             value={notes}
+            maxLength={10000}
             onChange={(e) => setNotes(e.target.value)}
             placeholder="Add your private notes about this candidate here..."
             className="flex-1 w-full bg-stone-950/60 border border-stone-850 rounded-xl p-6 text-sm text-stone-300 placeholder:text-stone-600 focus:outline-none focus:ring-2 focus:ring-emerald-400/15 focus:border-emerald-400/50 transition-all resize-none min-h-[250px]"
@@ -77,6 +85,7 @@ export function NotesPanel({ candidateId, initialNotes = '', onUpdateNotes }: No
             </motion.div>
           ) : (
             <motion.button
+              type="button"
               key="save"
               whileHover={{ scale: 1.02 }}
               whileTap={{ scale: 0.98 }}

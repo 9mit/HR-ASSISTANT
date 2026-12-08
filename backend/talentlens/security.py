@@ -47,8 +47,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         client_ip = request.client.host if request.client else "unknown"
         now = time.monotonic()
         window_start = now - self.window_seconds
+
+        # Periodically prune stale IPs so memory stays bounded
+        if len(self._hits) > 1000:
+            stale_ips = [
+                ip for ip, timestamps in self._hits.items()
+                if not timestamps or timestamps[-1] <= window_start
+            ]
+            for ip in stale_ips:
+                del self._hits[ip]
+
         hits = [t for t in self._hits[client_ip] if t > window_start]
         if len(hits) >= self.max_requests:
+            self._hits[client_ip] = hits
             return JSONResponse(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 content={"detail": "Too many requests. Please try again later."},
@@ -120,7 +131,13 @@ def validate_github_username(username: str | None) -> str | None:
         return None
     if not GITHUB_USERNAME_RE.fullmatch(username):
         return None
-    reserved = {"settings", "features", "about", "explore", "trending", "pricing", "topics"}
+    reserved = {
+        "settings", "features", "about", "explore", "trending", "pricing",
+        "topics", "actions", "orgs", "marketplace", "sponsors", "enterprise",
+        "login", "join", "security", "contact", "pulls", "issues",
+        "notifications", "codespaces", "copilot", "profile", "repository",
+        "repositories", "pages", "site", "blog",
+    }
     if username.lower() in reserved:
         return None
     return username
@@ -173,11 +190,20 @@ def validate_magic_bytes(filename: str, contents: bytes) -> None:
         # Disallow if it has known magic bytes for other complex formats
         if contents.startswith(b"%PDF-") or contents.startswith(b"PK\x03\x04"):
             raise HTTPException(status_code=400, detail="Invalid TXT file: complex binary signature detected")
-        try:
-            # Check if it's actually valid text
-            contents.decode('utf-8')
-        except UnicodeDecodeError:
-            raise HTTPException(status_code=400, detail="Invalid TXT file: must be valid UTF-8 text")
+        # Allow UTF-8, UTF-16 (with BOM), or Windows-1252/Latin-1 plain text while rejecting binary null-byte payloads
+        is_utf16 = contents.startswith((b"\xff\xfe", b"\xfe\xff"))
+        if not is_utf16 and b"\x00" in contents:
+            raise HTTPException(status_code=400, detail="Invalid TXT file: binary content detected")
+        decoded = False
+        for encoding in ("utf-8", "utf-16", "cp1252"):
+            try:
+                contents.decode(encoding)
+                decoded = True
+                break
+            except UnicodeDecodeError:
+                continue
+        if not decoded:
+            raise HTTPException(status_code=400, detail="Invalid TXT file: unreadable text encoding")
 
 
 

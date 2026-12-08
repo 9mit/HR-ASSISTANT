@@ -43,13 +43,6 @@ class FinalizePoolRequest(BaseModel):
     shortlisted_ids: List[str] = Field(..., description="List of string candidate IDs to shortlist")
 
 
-class SaveNoteRequest(BaseModel):
-    """Schema for saving HR notes (Legacy)."""
-    candidate_id: int = Field(..., description="Candidate ID")
-    content: str = Field(..., description="Note content")
-    created_by: Optional[str] = Field(None, description="HR user who created note")
-
-
 class SaveNotesRequest(BaseModel):
     """Schema for saving HR notes (Frontend)."""
     candidate_id: str = Field(..., max_length=32)
@@ -64,11 +57,21 @@ class SaveNotesRequest(BaseModel):
 
 
 class SendEmailRequest(BaseModel):
-    """Schema for sending any type of email."""
-    candidate_id: str
-    email: Optional[str] = None
-    subject: str
-    body: str
+    """Schema for sending an email to a candidate."""
+    candidate_id: str = Field(..., max_length=32)
+    recipient_email: Optional[str] = None
+    subject: str = Field(..., min_length=1, max_length=500)
+    body: str = Field(..., min_length=1, max_length=20000)
+    email_type: str = Field(default="custom", max_length=50)
+    hr_email: Optional[str] = None
+    hr_name: Optional[str] = None
+
+    @field_validator("candidate_id")
+    @classmethod
+    def send_candidate_id_numeric(cls, value: str) -> str:
+        if not value.isdigit():
+            raise ValueError("candidate_id must be numeric")
+        return value
 
 
 # ============ Base Components ============
@@ -99,22 +102,6 @@ class ParsedResume(BaseModel):
     redactions_applied: List[str] = Field(default_factory=list)
 
 
-class ExperienceItem(BaseModel):
-    """Experience/Employment item."""
-    job_title: str
-    company: str
-    duration: Optional[str] = None
-    description: Optional[str] = None
-
-
-class EducationItem(BaseModel):
-    """Education item."""
-    degree: str
-    institution: str
-    field: Optional[str] = None
-    graduation_year: Optional[int] = None
-
-
 class ProjectResponse(BaseModel):
     """GitHub/Portfolio project response."""
     model_config = ConfigDict(from_attributes=True)
@@ -137,7 +124,7 @@ class GitHubRepo(BaseModel):
     url: Optional[str] = None
     stars: int = 0
     forks: int = 0
-    commit_frequency: float = 0.0
+    commit_frequency: Optional[str] = None
     primary_language: Optional[str] = None
     readme_quality_score: float = 0.0
 
@@ -248,12 +235,16 @@ class CandidateRecord(BaseModel):
     score: float = 0.0
     decision: Decision = "review"
     summary: str = ""
+    matched_skills: List[str] = Field(default_factory=list)
+    missing_skills: List[str] = Field(default_factory=list)
     missing_info_flags: List[str] = Field(default_factory=list)
     interview_questions: List[str] = Field(default_factory=list)
     communication: Optional[CandidateCommunication] = None
     audit: Optional[CandidateAudit] = None
     counterfactuals: List[CounterfactualLever] = Field(default_factory=list)
     github: Optional[GitHubAnalysis] = None
+    resume_projects: List[Dict[str, Any]] = Field(default_factory=list)
+    redacted_preview: Optional[str] = None
     file_name: Optional[str] = None
     stored_file: Optional[str] = None
     error: Optional[str] = None
@@ -266,6 +257,9 @@ class BatchSummary(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
     role: str
+    job_description: Optional[str] = None
+    required_skills: List[str] = Field(default_factory=list)
+    preferred_skills: List[str] = Field(default_factory=list)
     salary_range: SalaryRange
     total_files: int
     processed_candidates: int
@@ -278,6 +272,27 @@ class BatchSummary(BaseModel):
     selected_model_label: Optional[str] = None
     generated_at: datetime
     fairness_highlights: List[str] = Field(default_factory=list)
+
+
+class BatchListItem(BaseModel):
+    """Saved batch metadata for history switcher."""
+    id: str
+    job_title: str
+    salary_min: Optional[float] = None
+    salary_max: Optional[float] = None
+    required_skills: List[str] = Field(default_factory=list)
+    preferred_skills: List[str] = Field(default_factory=list)
+    candidate_count: int = 0
+    created_at: datetime
+
+
+class EmailStatusResponse(BaseModel):
+    """Outbound email configuration status."""
+    configured: bool
+    provider: Literal["resend", "smtp", "none"]
+    from_email: Optional[str] = None
+    auto_send_allowed: bool
+    note: str
 
 
 # ============ Root API Responses ============
@@ -314,25 +329,6 @@ class CandidateResponse(BaseModel):
     projects: List[ProjectResponse] = []
     created_at: datetime
     updated_at: datetime
-
-
-class RankedCandidatesResponse(BaseModel):
-    """Grouped ranking results."""
-    batch_id: int
-    job_title: str
-    total_candidates: int
-    shortlist: List[CandidateRecord]
-    review: List[CandidateRecord]
-    rejected: List[CandidateRecord]
-
-
-class UploadResumesResponse(BaseModel):
-    """Status of a partial or initial upload run."""
-    batch_id: int
-    uploaded_count: int
-    failed_count: int
-    processing_status: str
-    errors: List[str] = []
 
 
 class ApiMessage(BaseModel):

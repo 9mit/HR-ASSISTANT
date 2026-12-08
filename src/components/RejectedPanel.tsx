@@ -1,12 +1,13 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import { Candidate } from '../types';
-import { Loader2, Mail, Send, ChevronRight } from 'lucide-react';
+import { Loader2, Mail, Send, ChevronRight, Copy, Check, RefreshCw, Search } from 'lucide-react';
 import { buildApiHeaders, getApiUrl } from '../api';
 import { useNotifications } from './NotificationContext';
 
 interface RejectedPanelProps {
   onSelectCandidate: (c: Candidate) => void;
+  refreshTrigger?: number;
 }
 
 const tableContainerVariants = {
@@ -16,59 +17,82 @@ const tableContainerVariants = {
     y: 0,
     transition: {
       duration: 0.4,
-      staggerChildren: 0.05
-    }
-  }
+      staggerChildren: 0.05,
+    },
+  },
 };
 
 const rowVariants = {
   hidden: { opacity: 0, x: -10 },
-  show: { opacity: 1, x: 0, transition: { duration: 0.3 } }
+  show: { opacity: 1, x: 0, transition: { duration: 0.3 } },
 };
 
-export function RejectedPanel({ onSelectCandidate }: RejectedPanelProps) {
+export function RejectedPanel({ onSelectCandidate, refreshTrigger = 0 }: RejectedPanelProps) {
   const { showNotification } = useNotifications();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [copiedEmails, setCopiedEmails] = useState(false);
 
   const apiUrl = getApiUrl();
 
   const loadRejected = useCallback(async () => {
     try {
       setLoading(true);
+      setError(null);
       const res = await fetch(`${apiUrl}/api/pool/candidates?decision=rejected`, {
         headers: buildApiHeaders(),
       });
       if (!res.ok) throw new Error('Failed to fetch rejected candidates');
-      const data = await res.json();
+      const data: Candidate[] = await res.json();
       setCandidates(data);
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Failed to fetch rejected candidates');
     } finally {
       setLoading(false);
     }
   }, [apiUrl]);
 
   useEffect(() => {
-    loadRejected();
-  }, [loadRejected]);
+    void loadRejected();
+  }, [loadRejected, refreshTrigger]);
 
-  const handleMassReject = () => {
-    const emails = candidates.map(c => c.email).filter(Boolean).join(',');
-    if (!emails) {
-      showNotification("No email addresses found for the rejected candidates.", "error");
+  const filteredCandidates = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return candidates;
+    return candidates.filter((c) =>
+      [c.name, c.alias, c.email].filter(Boolean).join(' ').toLowerCase().includes(q)
+    );
+  }, [candidates, searchQuery]);
+
+  const validEmails = useMemo(
+    () => Array.from(new Set(candidates.map((c) => c.email).filter((e): e is string => Boolean(e && e.trim())))),
+    [candidates]
+  );
+
+  const mailtoHref = useMemo(() => {
+    if (!validEmails.length) return '#';
+    const subject = encodeURIComponent('Update on your application');
+    const body = encodeURIComponent(
+      'Thank you for your interest in our position.\n\nAfter careful consideration of your application, we have decided to move forward with other candidates whose qualifications more closely match our current needs.\n\nWe appreciate the time you invested in our process and encourage you to apply for future openings that align with your skills and experience.\n\nBest regards,\nHiring Team'
+    );
+    return `mailto:?bcc=${encodeURIComponent(validEmails.join(','))}&subject=${subject}&body=${body}`;
+  }, [validEmails]);
+
+  const handleCopyEmails = async () => {
+    if (!validEmails.length) {
+      showNotification('No email addresses found for rejected candidates.', 'error');
       return;
     }
-
-    // Default rejection template
-    const subject = encodeURIComponent("Update on your application");
-    const body = encodeURIComponent(
-      "Thank you for your interest in our position.\n\nAfter careful consideration of your application, we have decided to move forward with other candidates whose qualifications more closely match our current needs.\n\nWe appreciate the time you invested in our process and encourage you to apply for future openings that align with your skills and experience.\n\nBest regards,\nHiring Team"
-    );
-
-    const mailtoLink = `mailto:?bcc=${emails}&subject=${subject}&body=${body}`;
-    window.open(mailtoLink, '_blank');
+    try {
+      await navigator.clipboard.writeText(validEmails.join(', '));
+      setCopiedEmails(true);
+      showNotification(`Copied ${validEmails.length} email(s) to clipboard.`, 'success');
+      setTimeout(() => setCopiedEmails(false), 2000);
+    } catch {
+      showNotification('Failed to copy emails.', 'error');
+    }
   };
 
   if (loading) {
@@ -84,8 +108,9 @@ export function RejectedPanel({ onSelectCandidate }: RejectedPanelProps) {
     return (
       <div className="p-10 text-center glass-panel rounded-2xl border border-rose-500/20 bg-rose-950/10">
         <p className="text-rose-400 font-semibold text-sm">Error: {error}</p>
-        <button 
-          onClick={loadRejected}
+        <button
+          type="button"
+          onClick={() => void loadRejected()}
           className="mt-4 px-4 py-2 bg-stone-900 border border-stone-850 rounded-xl text-stone-300 hover:bg-stone-850 transition-colors text-xs font-semibold"
         >
           Try Again
@@ -102,23 +127,65 @@ export function RejectedPanel({ onSelectCandidate }: RejectedPanelProps) {
             <Mail className="w-5 h-5 text-rose-400" />
             Rejected Candidates
           </h2>
-          <p className="text-xs md:text-sm text-stone-400 mt-1">Send a batch email to BCC all rejected candidates in one click.</p>
+          <p className="text-xs md:text-sm text-stone-400 mt-1">
+            {validEmails.length} of {candidates.length} rejected candidate(s) have email addresses on file.
+          </p>
         </div>
-        <button 
-          onClick={handleMassReject}
-          disabled={candidates.length === 0}
-          className="relative overflow-hidden group bg-gradient-to-r from-rose-500 to-orange-500 hover:from-rose-400 hover:to-orange-400 text-stone-950 px-6 py-3 rounded-xl font-bold text-xs disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-[0_0_25px_rgba(244,63,94,0.2)] hover:shadow-[0_0_35px_rgba(244,63,94,0.4)] flex items-center justify-center gap-2 cursor-pointer"
-        >
-          <Send className="w-4 h-4 text-stone-950" />
-          <span>Send Mass Rejection</span>
-          <span className="bg-stone-950/20 px-2 py-0.5 rounded-md text-[10px] font-black tracking-wider">
-            {candidates.length}
-          </span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {candidates.length > 0 && (
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-stone-500" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter rejected..."
+                aria-label="Filter rejected candidates"
+                className="w-40 rounded-xl border border-stone-850 bg-stone-900/50 py-2 pl-8 pr-3 text-xs text-stone-200 outline-none placeholder:text-stone-600 focus:border-rose-400/50"
+              />
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => void loadRejected()}
+            aria-label="Refresh rejected list"
+            className="p-2.5 rounded-xl border border-stone-800 bg-stone-900/50 text-stone-400 hover:text-stone-200 transition-colors"
+          >
+            <RefreshCw className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopyEmails()}
+            disabled={validEmails.length === 0}
+            className="flex items-center gap-1.5 rounded-xl border border-stone-800 bg-stone-900/50 px-4 py-2.5 text-xs font-semibold text-stone-300 hover:bg-stone-800 disabled:opacity-50 transition-colors"
+          >
+            {copiedEmails ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+            Copy BCC
+          </button>
+          <a
+            href={mailtoHref}
+            onClick={(e) => {
+              if (!validEmails.length) {
+                e.preventDefault();
+                showNotification('No email addresses found for the rejected candidates.', 'error');
+              }
+            }}
+            aria-disabled={validEmails.length === 0}
+            className={`relative overflow-hidden group bg-gradient-to-r from-rose-500 to-orange-500 hover:from-rose-400 hover:to-orange-400 text-stone-950 px-6 py-3 rounded-xl font-bold text-xs transition-all shadow-[0_0_25px_rgba(244,63,94,0.2)] hover:shadow-[0_0_35px_rgba(244,63,94,0.4)] flex items-center justify-center gap-2 ${
+              validEmails.length === 0 ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+            }`}
+          >
+            <Send className="w-4 h-4 text-stone-950" />
+            <span>Open Mass Rejection</span>
+            <span className="bg-stone-950/20 px-2 py-0.5 rounded-md text-[10px] font-black tracking-wider">
+              {validEmails.length}
+            </span>
+          </a>
+        </div>
       </div>
 
-      {candidates.length > 0 ? (
-        <motion.div 
+      {filteredCandidates.length > 0 ? (
+        <motion.div
           variants={tableContainerVariants}
           initial="hidden"
           animate="show"
@@ -135,10 +202,10 @@ export function RejectedPanel({ onSelectCandidate }: RejectedPanelProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-850/50">
-                {candidates.map((candidate) => (
-                  <motion.tr 
+                {filteredCandidates.map((candidate) => (
+                  <motion.tr
                     variants={rowVariants}
-                    key={candidate.id} 
+                    key={candidate.id}
                     className="group transition-all duration-300 hover:bg-stone-900/20"
                   >
                     <td className="px-8 py-5 align-middle">
@@ -155,7 +222,8 @@ export function RejectedPanel({ onSelectCandidate }: RejectedPanelProps) {
                       </span>
                     </td>
                     <td className="px-8 py-5 align-middle text-right">
-                      <button 
+                      <button
+                        type="button"
                         onClick={() => onSelectCandidate(candidate)}
                         className="inline-flex items-center gap-1.5 text-cyan-400 hover:text-cyan-300 text-xs uppercase tracking-wider font-bold transition-all group-hover:translate-x-1 duration-300 cursor-pointer"
                       >
@@ -171,7 +239,9 @@ export function RejectedPanel({ onSelectCandidate }: RejectedPanelProps) {
       ) : (
         <div className="p-16 text-center border border-dashed border-stone-850 rounded-[2rem] bg-stone-950/20 flex flex-col items-center justify-center gap-3">
           <Mail className="w-8 h-8 text-stone-600" />
-          <p className="text-stone-500 text-sm max-w-sm">No rejected candidates yet.</p>
+          <p className="text-stone-500 text-sm max-w-sm">
+            {candidates.length > 0 ? 'No rejected candidates match your filter.' : 'No rejected candidates yet.'}
+          </p>
         </div>
       )}
     </div>

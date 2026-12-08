@@ -1,7 +1,7 @@
 """SQLAlchemy ORM models for PostgreSQL."""
 from datetime import datetime, timezone
 from enum import Enum as PyEnum
-from sqlalchemy import Column, String, Integer, Float, DateTime, ForeignKey, JSON, Text, Enum, Boolean, Index
+from sqlalchemy import Column, String, Integer, Float, DateTime, ForeignKey, JSON, Text, Boolean, Index
 from sqlalchemy.orm import relationship
 
 from .database import Base
@@ -13,6 +13,8 @@ class RankingDecision(str, PyEnum):
     REVIEW = "review"
     REJECTED = "rejected"
     NEEDS_CLARIFICATION = "needs_clarification"
+    SALARY_MISMATCH = "salary_mismatch"
+    INVALID = "invalid"
     UNDER_CONSIDERATION = "under_consideration"
 
 

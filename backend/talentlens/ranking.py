@@ -1,19 +1,24 @@
 """Candidate ranking and scoring engine."""
+from __future__ import annotations
+
 import logging
+import math
 import re
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
+
+import numpy as np
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-import numpy as np
 
 from .models import RankingDecision
-from .settings import settings
+from .parser import _EXTRA_SKILL_ALIAS_PATTERNS, _SKILL_PATTERNS
+from .utils import normalize_skill, unique_preserve_order
 
 logger = logging.getLogger(__name__)
 
 
 # ──────────────────────────────────────────────────────────────
-# Project keywords for resume-based project extraction
+# Project & role-skill inference helpers
 # ──────────────────────────────────────────────────────────────
 PROJECT_ACTION_VERBS = (
     "developed", "built", "created", "designed", "implemented",
@@ -30,6 +35,54 @@ TECH_KEYWORDS = (
     "deep learning", "tensorflow", "pytorch", "api", "database",
     "frontend", "backend", "full-stack", "mobile", "android", "ios",
 )
+
+ROLE_SKILL_TAXONOMY: list[tuple[tuple[str, ...], list[str]]] = [
+    (("frontend", "front-end", "front end", "ui engineer"), ["React", "TypeScript", "JavaScript", "HTML", "CSS", "Git"]),
+    (("backend", "back-end", "back end", "api engineer"), ["Python", "SQL", "REST API", "Docker", "Git", "Microservices"]),
+    (("full stack", "fullstack", "full-stack"), ["React", "TypeScript", "Node.js", "Python", "SQL", "REST API", "Docker"]),
+    (("machine learning", "ml engineer", "ai engineer", "nlp", "deep learning"), ["Python", "Machine Learning", "PyTorch", "Scikit-Learn", "SQL", "Docker"]),
+    (("data scientist", "data science", "analytics"), ["Python", "SQL", "Pandas", "NumPy", "Machine Learning", "Scikit-Learn"]),
+    (("data engineer", "etl", "analytics engineer"), ["Python", "SQL", "Spark", "Airflow", "PostgreSQL", "AWS"]),
+    (("devops", "sre", "site reliability", "platform engineer", "cloud engineer", "infrastructure"), ["Docker", "Kubernetes", "AWS", "Terraform", "CI/CD", "Linux"]),
+    (("mobile", "ios", "android", "react native", "flutter"), ["React Native", "Flutter", "Android", "Kotlin", "Swift", "Git"]),
+    (("qa", "sdet", "test engineer", "automation engineer"), ["Python", "Pytest", "Playwright", "Cypress", "CI/CD", "REST API"]),
+    (("product manager", "product management"), ["Product Management", "Agile", "Scrum", "Jira", "SQL"]),
+    (("software engineer", "software developer", "sde"), ["Python", "JavaScript", "SQL", "Git", "REST API", "Data Structures"]),
+]
+
+
+def extract_role_and_jd_skills(
+    role: str,
+    job_description: str | None = None,
+    explicit_required: list[str] | None = None,
+) -> list[str]:
+    """
+    Determine required skills from explicit input, role title, job description,
+    and fallback role taxonomy using boundary-aware matching.
+    """
+    if explicit_required:
+        cleaned = unique_preserve_order(explicit_required)
+        if cleaned:
+            return cleaned
+
+    combined_text = "\n".join(part for part in (role, job_description or "") if part)
+    detected: list[str] = []
+
+    for skill, pattern in _SKILL_PATTERNS:
+        if pattern.search(combined_text):
+            detected.append(skill)
+    for canonical, alias_pat in _EXTRA_SKILL_ALIAS_PATTERNS:
+        if alias_pat.search(combined_text):
+            detected.append(canonical)
+
+    # Supplement with role taxonomy when few explicit tech keywords appear in role/JD
+    role_lower = (role or "").lower()
+    if len(detected) < 3:
+        for role_hints, defaults in ROLE_SKILL_TAXONOMY:
+            if any(hint in role_lower for hint in role_hints):
+                detected.extend(defaults)
+
+    return unique_preserve_order(detected)
 
 
 def extract_resume_projects(resume_text: str) -> List[Dict[str, Any]]:
@@ -48,14 +101,12 @@ def extract_resume_projects(resume_text: str) -> List[Dict[str, Any]]:
 
     for line in lines:
         lowered = line.lower()
-        # Look for lines that describe project work
-        has_action_verb = any(verb in lowered for verb in PROJECT_ACTION_VERBS)
+        has_action_verb = any(re.search(rf"\b{re.escape(verb)}\b", lowered) for verb in PROJECT_ACTION_VERBS)
         has_tech = any(tech in lowered for tech in TECH_KEYWORDS)
 
         if has_action_verb and has_tech and len(line) > 30:
-            # Score based on richness of the description
             tech_count = sum(1 for tech in TECH_KEYWORDS if tech in lowered)
-            verb_count = sum(1 for verb in PROJECT_ACTION_VERBS if verb in lowered)
+            verb_count = sum(1 for verb in PROJECT_ACTION_VERBS if re.search(rf"\b{re.escape(verb)}\b", lowered))
             detail_score = min((tech_count * 15) + (verb_count * 10) + (len(line) // 20), 100)
 
             projects.append({
@@ -68,7 +119,7 @@ def extract_resume_projects(resume_text: str) -> List[Dict[str, Any]]:
                 "readme_quality_score": detail_score,
             })
 
-    return projects[:6]  # Cap at 6 resume-mentioned projects
+    return projects[:6]
 
 
 def generate_interview_questions(
@@ -76,72 +127,52 @@ def generate_interview_questions(
     skills: List[str],
     experience_summary: str | None,
     projects: List[Dict[str, Any]],
+    missing_skills: List[str] | None = None,
 ) -> List[str]:
-    """
-    Generate interview questions locally based on the candidate's profile.
-    No external APIs needed.
-    """
+    """Generate tailored interview questions locally based on the candidate's profile."""
     questions: list[str] = []
 
-    # Role-based questions
     role_lower = role.lower()
     if "frontend" in role_lower or "react" in role_lower:
-        questions.append("Describe your approach to state management in large-scale React applications.")
+        questions.append("Describe your approach to state management and rendering performance in large frontend apps.")
     elif "backend" in role_lower or "api" in role_lower:
-        questions.append("How do you handle database migrations and schema changes in production?")
+        questions.append("How do you handle database migrations, backward compatibility, and scaling bottlenecks in production?")
     elif "full stack" in role_lower or "fullstack" in role_lower:
-        questions.append("Walk me through how you'd design a feature end-to-end, from API to UI.")
+        questions.append("Walk me through how you'd design a feature end-to-end, from schema and API to UI state.")
     elif "data" in role_lower or "ml" in role_lower or "machine learning" in role_lower:
-        questions.append("How do you validate that a model's performance is production-ready?")
+        questions.append("How do you validate that a model's offline performance holds up reliably in production?")
     elif "devops" in role_lower or "cloud" in role_lower or "infra" in role_lower:
-        questions.append("Describe your approach to zero-downtime deployments.")
+        questions.append("Describe your approach to zero-downtime deployments and rollback automation.")
     else:
-        questions.append(f"What drew you to a {role} position, and how does your background prepare you?")
+        questions.append(f"What drew you to this {role} position, and which past challenges best prepared you for it?")
 
-    # Skill-based questions
     if skills:
-        top_skills = skills[:3]
-        for skill in top_skills:
-            questions.append(f"Tell me about a challenging problem you solved using {skill}.")
+        for skill in skills[:2]:
+            questions.append(f"Tell me about a challenging production problem you solved using {skill}.")
 
-    # Experience-based questions
-    if experience_summary:
-        questions.append("What was the most impactful project in your career so far, and why?")
+    if missing_skills:
+        gap = ", ".join(missing_skills[:2])
+        questions.append(f"This role touches {gap} — what is your closest transferable experience, and how would you ramp up?")
 
-    # Project-based questions
     if projects:
         proj_names = [p.get("name", "your project") for p in projects[:2]]
         for name in proj_names:
-            clean_name = name[:50]
-            questions.append(f"Can you walk me through the architecture and decisions behind '{clean_name}'?")
+            clean_name = str(name)[:50]
+            questions.append(f"Can you walk me through the architecture and tradeoffs behind '{clean_name}'?")
+    elif experience_summary:
+        questions.append("What was the most impactful system or initiative you owned in your recent role, and why?")
 
-    return questions[:5]  # Cap at 5
+    return unique_preserve_order(questions)[:5]
 
 
 class RankingEngine:
-    """Score and rank candidates based on job requirements.
-    
-    UNIQUE SCORING GUARANTEE:
-    - No two resumes receive the same score
-    - Tiebreaker analysis applied to differentiate tied candidates
-    - Consistency checks ensure score uniqueness across batch
-    """
+    """Score and rank candidates based on job requirements."""
 
     def __init__(self):
-        """Initialize ranking engine."""
         self.skill_weight = 0.40
         self.project_weight = 0.30
         self.experience_weight = 0.20
         self.certification_weight = 0.10
-        
-        # Tiebreaker weights for deeper differentiation
-        self.tiebreaker_weights = {
-            "portfolio_depth": 0.25,      # Number and variety of projects
-            "certification_depth": 0.20,   # Certifications and education
-            "skill_specialty": 0.20,       # Depth in specialized skills
-            "experience_continuity": 0.15, # Consistency of experience
-            "resume_quality": 0.20,        # Overall resume richness
-        }
 
     def rank_candidate(
         self,
@@ -149,111 +180,83 @@ class RankingEngine:
         job_requirements: Dict[str, Any],
         apply_tiebreaker: bool = True,
     ) -> Dict[str, Any]:
-        """
-        Rank a single candidate against job requirements.
-        
-        Args:
-            candidate_data: Candidate information
-            job_requirements: Job requirements from batch
-            apply_tiebreaker: When False, skip uniqueness offset (used by counterfactuals)
-            
-        Returns:
-            Ranking result with scores and decision
-        """
-        result = {
+        """Rank a single candidate against job requirements."""
+        result: Dict[str, Any] = {
             "skill_match_score": 0.0,
             "experience_score": 0.0,
             "project_quality_score": 0.0,
             "overall_score": 0.0,
             "decision": RankingDecision.REJECTED,
             "explanation": "",
+            "matched_skills": [],
+            "missing_skills": [],
+            "salary_status": "unknown",
             "score_breakdown": {},
         }
 
         try:
-            # Extract required information
-            candidate_skills = candidate_data.get("skills", [])
-            candidate_experience_years = candidate_data.get("experience_years", 0)
-            candidate_projects = candidate_data.get("projects", [])
+            candidate_skills = candidate_data.get("skills", []) or []
+            candidate_experience_years = candidate_data.get("experience_years")
+            candidate_projects = candidate_data.get("projects", []) or []
             candidate_salary = candidate_data.get("salary_expectation")
-            resume_projects = candidate_data.get("resume_projects", [])
-            
-            required_skills = job_requirements.get("required_skills", [])
+            resume_projects = candidate_data.get("resume_projects", []) or []
+
+            required_skills = job_requirements.get("required_skills", []) or []
+            preferred_skills = job_requirements.get("preferred_skills", []) or []
             salary_min = job_requirements.get("salary_min")
             salary_max = job_requirements.get("salary_max")
 
-            # Calculate individual scores
-            skill_score = self._score_skill_match(
-                candidate_skills, required_skills
+            skill_score, matched_skills, missing_skills = self._score_skill_match_detailed(
+                candidate_skills, required_skills, preferred_skills
             )
             experience_score = self._score_experience(candidate_experience_years)
-
-            # Project scoring: use GitHub if available, fall back to
-            # resume-extracted projects, and finally use a neutral score
-            # so that candidates without any project data are NOT penalized.
             project_score = self._score_projects_fair(
                 github_projects=candidate_projects,
                 resume_projects=resume_projects,
             )
-
             cert_score = self._score_certifications(candidate_data)
 
-            # Check salary compatibility
-            salary_acceptable, salary_explanation = self._check_salary(
-                candidate_salary, salary_min, salary_max
+            overall_score = round(
+                skill_score * self.skill_weight
+                + experience_score * self.experience_weight
+                + project_score * self.project_weight
+                + cert_score * self.certification_weight,
+                2,
             )
 
+            result["skill_match_score"] = round(skill_score, 2)
+            result["experience_score"] = round(experience_score, 2)
+            result["project_quality_score"] = round(project_score, 2)
+            result["overall_score"] = overall_score
+            result["matched_skills"] = matched_skills
+            result["missing_skills"] = missing_skills
+            result["score_breakdown"] = {
+                "skill": {"score": round(skill_score, 2), "weight": self.skill_weight},
+                "experience": {"score": round(experience_score, 2), "weight": self.experience_weight},
+                "projects": {"score": round(project_score, 2), "weight": self.project_weight},
+                "certifications": {"score": round(cert_score, 2), "weight": self.certification_weight},
+            }
+
+            salary_acceptable, salary_explanation, salary_status = self._check_salary(
+                candidate_salary, salary_min, salary_max
+            )
+            result["salary_status"] = salary_status
+
             if not salary_acceptable:
-                result["decision"] = RankingDecision.NEEDS_CLARIFICATION
+                if salary_status == "missing_expectation":
+                    result["decision"] = RankingDecision.NEEDS_CLARIFICATION
+                else:
+                    result["decision"] = RankingDecision.SALARY_MISMATCH
                 result["explanation"] = salary_explanation
-                # We still calculate the score for transparency even if clarify is needed
-                overall_score = (
-                    skill_score * self.skill_weight
-                    + experience_score * self.experience_weight
-                    + project_score * self.project_weight
-                    + cert_score * self.certification_weight
-                )
-                result["overall_score"] = overall_score
-                result["skill_match_score"] = skill_score
-                result["experience_score"] = experience_score
-                result["project_quality_score"] = project_score
-                result["score_breakdown"] = {
-                    "skill": {"score": skill_score, "weight": self.skill_weight},
-                    "experience": {"score": experience_score, "weight": self.experience_weight},
-                    "projects": {"score": project_score, "weight": self.project_weight},
-                    "certifications": {"score": cert_score, "weight": self.certification_weight},
-                }
-                
                 if apply_tiebreaker:
                     result = self.apply_uniqueness_tiebreaker(result, candidate_data)
                 return result
 
-            # Calculate weighted overall score
-            overall_score = (
-                skill_score * self.skill_weight
-                + experience_score * self.experience_weight
-                + project_score * self.project_weight
-                + cert_score * self.certification_weight
-            )
-
-            # Determine decision tier
             decision, explanation = self._make_decision(
                 overall_score, skill_score, experience_score, project_score
             )
-
-            # Build result
-            result["skill_match_score"] = skill_score
-            result["experience_score"] = experience_score
-            result["project_quality_score"] = project_score
-            result["overall_score"] = overall_score
             result["decision"] = decision
             result["explanation"] = explanation
-            result["score_breakdown"] = {
-                "skill": {"score": skill_score, "weight": self.skill_weight},
-                "experience": {"score": experience_score, "weight": self.experience_weight},
-                "projects": {"score": project_score, "weight": self.project_weight},
-                "certifications": {"score": cert_score, "weight": self.certification_weight},
-            }
 
             if apply_tiebreaker:
                 result = self.apply_uniqueness_tiebreaker(result, candidate_data)
@@ -261,77 +264,88 @@ class RankingEngine:
             return result
 
         except Exception as e:
-            logger.error(f"Error ranking candidate: {str(e)}")
+            logger.error("Error ranking candidate: %s", str(e))
             result["explanation"] = f"Ranking error: {str(e)}"
             return result
 
-    def _score_skill_match(self, candidate_skills: List[str], required_skills: List[str]) -> float:
-        """
-        Score skill match using TF-IDF cosine similarity.
-        
-        Args:
-            candidate_skills: Candidate's skills
-            required_skills: Required skills
-            
-        Returns:
-            Skill match score (0-100)
-        """
+    def _score_skill_match(
+        self,
+        candidate_skills: List[str],
+        required_skills: List[str],
+        preferred_skills: List[str] | None = None,
+    ) -> float:
+        score, _, _ = self._score_skill_match_detailed(
+            candidate_skills, required_skills, preferred_skills or []
+        )
+        return score
+
+    def _score_skill_match_detailed(
+        self,
+        candidate_skills: List[str],
+        required_skills: List[str],
+        preferred_skills: List[str] | None = None,
+    ) -> tuple[float, list[str], list[str]]:
+        """Score skill match using canonical coverage + TF-IDF cosine similarity + preferred bonus."""
         if not required_skills:
-            return 50.0  # Default if no required skills
-        
+            if not candidate_skills:
+                return 30.0, [], []
+            # When role has zero detectable skills, give moderate credit scaled by skill breadth
+            breadth = min(50.0 + len(candidate_skills) * 2.5, 75.0)
+            return breadth, [], []
+
         if not candidate_skills:
-            return 0.0
-        
+            return 0.0, [], list(required_skills)
+
+        cand_by_norm: dict[str, str] = {}
+        for s in candidate_skills:
+            norm = normalize_skill(s)
+            if norm and norm not in cand_by_norm:
+                cand_by_norm[norm] = s
+
+        cand_norm_set = set(cand_by_norm.keys())
+        matched_skills: list[str] = []
+        missing_skills: list[str] = []
+        for req in required_skills:
+            norm = normalize_skill(req)
+            if norm in cand_norm_set:
+                matched_skills.append(req)
+            else:
+                missing_skills.append(req)
+
+        coverage_score = (len(matched_skills) / len(required_skills)) * 75.0
+
+        similarity_score = 0.0
         try:
-            # Normalize skills for fair comparison
-            candidate_normalized = [s.lower().strip() for s in candidate_skills]
-            required_normalized = [s.lower().strip() for s in required_skills]
-
-            # Create TF-IDF vectors
+            cand_tokens = sorted(cand_norm_set)
+            req_tokens = [normalize_skill(s) for s in required_skills if normalize_skill(s)]
             vectorizer = TfidfVectorizer(analyzer="char", ngram_range=(2, 3))
-            vectors = vectorizer.fit_transform([" ".join(candidate_normalized), " ".join(required_normalized)])
-            
-            # Calculate cosine similarity
-            similarity = cosine_similarity(vectors)[0][1]
-            
-            # Convert to percentage
-            score = similarity * 100
-            
-            # Boost for exact matches
-            exact_matches = len(set(candidate_normalized) & set(required_normalized))
-            score = min(score + (exact_matches * 5), 100.0)
-            
-            return score
-
+            vectors = vectorizer.fit_transform([" ".join(cand_tokens), " ".join(req_tokens)])
+            similarity = float(cosine_similarity(vectors)[0][1])
+            similarity_score = similarity * 25.0
         except Exception as e:
-            logger.warning(f"Error calculating skill match: {str(e)}")
-            # Fallback: simple matching
-            matches = len(set(candidate_skills) & set(required_skills))
-            if required_skills:
-                return (matches / len(required_skills)) * 100
-            return 0.0
+            logger.warning("Error calculating TF-IDF skill similarity: %s", str(e))
+            similarity_score = (len(matched_skills) / len(required_skills)) * 25.0
 
-    def _score_experience(self, years_of_experience: float) -> float:
-        """
-        Score candidate experience level.
-        
-        Args:
-            years_of_experience: Years of experience
-            
-        Returns:
-            Experience score (0-100)
-        """
-        if years_of_experience is None:
-            return 50.0  # Unknown experience = neutral
-        
+        pref_bonus = 0.0
+        if preferred_skills:
+            pref_matches = sum(1 for p in preferred_skills if normalize_skill(p) in cand_norm_set)
+            pref_bonus = min(pref_matches * 4.0, 10.0)
+
+        total = min(coverage_score + similarity_score + pref_bonus, 100.0)
+        return round(total, 2), matched_skills, missing_skills
+
+    def _score_experience(self, years_of_experience: Optional[float]) -> float:
+        """Score candidate experience level (0-100)."""
+        if years_of_experience is None or years_of_experience <= 0:
+            return 35.0 if years_of_experience == 0 else 50.0
         if years_of_experience < 1:
-            return 20.0
+            return 30.0
         elif years_of_experience < 2:
-            return 40.0
+            return 48.0
         elif years_of_experience < 5:
-            return 60.0
+            return 68.0
         elif years_of_experience < 10:
-            return 80.0
+            return 85.0
         else:
             return 100.0
 
@@ -342,141 +356,89 @@ class RankingEngine:
     ) -> float:
         """
         Score project portfolio quality fairly.
-
-        Strategy:
-        - If GitHub projects exist, use them (primary signal).
-        - If no GitHub but resume mentions projects, score those.
-        - If neither exists, return a NEUTRAL score (50.0) to avoid
-          penalizing candidates who simply don't list a GitHub URL.
-          This prevents bias against candidates without public GitHub profiles.
-
-        Args:
-            github_projects: Repos from GitHub scraping
-            resume_projects: Projects extracted from resume text
-
-        Returns:
-            Project score (0-100)
+        - GitHub projects exist: primary signal.
+        - Resume-described projects: fallback signal (capped at 80).
+        - Neither exists: neutral score (50.0) so candidates without GitHub are not penalized.
         """
-        # Primary: GitHub-based scoring
         if github_projects:
             return self._score_projects(github_projects)
-
-        # Fallback: Resume-based project scoring
         if resume_projects:
             return self._score_resume_projects(resume_projects)
-
-        # No project data at all → neutral score (not zero!)
-        # This ensures candidates without GitHub/project mentions are
-        # compared equally on their other factors.
         return 50.0
 
     def _score_projects(self, projects: List[Dict[str, Any]]) -> float:
-        """
-        Score project portfolio quality from GitHub data.
-        
-        Args:
-            projects: List of projects
-            
-        Returns:
-            Project score (0-100)
-        """
+        """Score project portfolio quality from GitHub data without penalizing active non-viral repos."""
         if not projects:
-            return 0.0
-        
+            return 50.0
+
         try:
             scores = []
-            
+            languages = set()
             for project in projects:
                 project_score = 0.0
-                
-                # Stars score (max 40)
-                stars = project.get("stars", 0)
-                project_score += min(stars / 10, 40)
-                
-                # Forks score (max 20)
-                forks = project.get("forks", 0)
-                project_score += min(forks / 5, 20)
-                
-                # README quality (max 30)
-                readme_quality = project.get("readme_quality_score", 0)
-                project_score += readme_quality * 0.3
-                
-                # Language diversity (max 10)
-                if project.get("language"):
-                    project_score += 10
-                
+
+                readme_quality = float(project.get("readme_quality_score") or 50.0)
+                project_score += readme_quality * 0.45  # max 45
+
+                lang = project.get("language") or project.get("primary_language")
+                if lang:
+                    languages.add(str(lang).lower())
+                    project_score += 12.0
+
+                freq = str(project.get("commit_frequency") or "").lower()
+                if freq == "active":
+                    project_score += 8.0
+                elif freq != "archived":
+                    project_score += 4.0
+
+                stars = max(0, int(project.get("stars") or 0))
+                forks = max(0, int(project.get("forks") or 0))
+                project_score += min(math.log1p(stars) * 6.5, 22.0)
+                project_score += min(math.log1p(forks) * 5.0, 13.0)
+
                 scores.append(min(project_score, 100.0))
-            
-            # Average the top 3 projects
+
             top_scores = sorted(scores, reverse=True)[:3]
-            return np.mean(top_scores) if top_scores else 0.0
+            base_avg = float(np.mean(top_scores)) if top_scores else 50.0
+            diversity_bonus = min(len(languages) * 2.5, 7.5)
+            return round(min(base_avg + diversity_bonus, 100.0), 2)
 
         except Exception as e:
-            logger.warning(f"Error scoring projects: {str(e)}")
-            return 0.0
+            logger.warning("Error scoring projects: %s", str(e))
+            return 50.0
 
     def _score_resume_projects(self, resume_projects: List[Dict[str, Any]]) -> float:
-        """
-        Score projects that were extracted from resume text (no GitHub).
-
-        This gives a fair project evaluation to candidates who describe
-        their work but don't have a GitHub profile.
-
-        Args:
-            resume_projects: Projects extracted from resume
-
-        Returns:
-            Project score (0-100)
-        """
+        """Score projects extracted from resume text (capped at 80)."""
         if not resume_projects:
-            return 50.0  # Neutral
+            return 50.0
 
         scores = []
         for proj in resume_projects:
-            # README quality score here represents description richness
-            detail_score = proj.get("readme_quality_score", 30)
+            detail_score = float(proj.get("readme_quality_score") or 40.0)
             scores.append(min(detail_score, 100.0))
 
         top_scores = sorted(scores, reverse=True)[:3]
-        raw_avg = np.mean(top_scores) if top_scores else 40.0
-
-        # Cap resume-based projects to 80% to keep GitHub data as a
-        # premium signal while still being fair.
-        return min(raw_avg, 80.0)
+        raw_avg = float(np.mean(top_scores)) if top_scores else 50.0
+        return round(min(max(raw_avg, 50.0), 80.0), 2)
 
     def _score_certifications(self, candidate_data: Dict[str, Any]) -> float:
-        """
-        Score certifications and qualifications.
-        
-        NOTE: This method intentionally does NOT boost scores based on
-        institution names (e.g., IIT, NIT) to prevent institutional bias.
-        All recognized degrees are treated equally.
-        
-        Args:
-            candidate_data: Candidate information
-            
-        Returns:
-            Certification score (0-100)
-        """
+        """Score certifications and education equally without institutional bias."""
         certs = candidate_data.get("certifications", [])
         education = candidate_data.get("education", [])
-        
+
         score = 0.0
-        
-        # Education score (max 60) — bias-free, no institutional boosting
         if education:
-            base_edu_score = 40  # Any recognized education gets the same base
+            base_edu_score = 40.0
             if isinstance(education, list):
-                score += min(base_edu_score + (len(education) * 5), 60)
-            elif education:
+                score += min(base_edu_score + (len(education) * 5.0), 60.0)
+            else:
                 score += base_edu_score
-        
-        # Certification score (max 40)
+
         if isinstance(certs, list):
-            score += min(len(certs) * 10, 40)
+            score += min(len(certs) * 12.0, 40.0)
         elif certs:
-            score += 20
-        
+            score += 20.0
+
         return min(score, 100.0)
 
     def _check_salary(
@@ -484,37 +446,29 @@ class RankingEngine:
         candidate_salary: Optional[float],
         salary_min: Optional[float],
         salary_max: Optional[float],
-    ) -> tuple[bool, str]:
-        """
-        Check if candidate salary expectation is within range.
-        
-        Args:
-            candidate_salary: Candidate's salary expectation
-            salary_min: Minimum salary from job posting
-            salary_max: Maximum salary from job posting
-            
-        Returns:
-            Tuple of (is_acceptable, explanation)
-        """
+    ) -> tuple[bool, str, str]:
+        """Check if candidate salary expectation is within range."""
         if salary_min is None and salary_max is None:
-            return True, "No salary requirements specified"
-        
+            return True, "No salary requirements specified", "unknown"
+
         if candidate_salary is None:
-            return False, "Salary expectation not provided - needs clarification"
-        
+            return False, "Salary expectation not provided — needs clarification", "missing_expectation"
+
         if salary_min is not None and candidate_salary < salary_min:
             return (
                 False,
-                f"Candidate salary expectation ({candidate_salary}) below minimum ({salary_min})",
+                f"Candidate salary expectation ({candidate_salary:,.0f}) is below range minimum ({salary_min:,.0f})",
+                "out_of_range",
             )
-        
+
         if salary_max is not None and candidate_salary > salary_max:
             return (
                 False,
-                f"Candidate salary expectation ({candidate_salary}) above maximum ({salary_max})",
+                f"Candidate salary expectation ({candidate_salary:,.0f}) exceeds range maximum ({salary_max:,.0f})",
+                "out_of_range",
             )
-        
-        return True, "Salary within range"
+
+        return True, "Salary within range", "within_range"
 
     def _make_decision(
         self,
@@ -523,18 +477,6 @@ class RankingEngine:
         experience_score: float,
         project_score: float,
     ) -> tuple[RankingDecision, str]:
-        """
-        Make hiring decision based on scores.
-        
-        Args:
-            overall_score: Overall score
-            skill_score: Skill match score
-            experience_score: Experience score
-            project_score: Project quality score
-            
-        Returns:
-            Tuple of (decision, explanation)
-        """
         if overall_score >= 75:
             return (
                 RankingDecision.SHORTLIST,
@@ -548,11 +490,11 @@ class RankingEngine:
                 reasons.append("strong portfolio")
             if experience_score >= 70:
                 reasons.append("relevant experience")
-            
+
             reason_text = ", ".join(reasons) if reasons else "moderate overall match"
             return (
                 RankingDecision.REVIEW,
-                f"Candidate for review ({overall_score:.1f}% overall) - {reason_text}",
+                f"Candidate for review ({overall_score:.1f}% overall) — {reason_text}",
             )
         else:
             return (
@@ -561,107 +503,52 @@ class RankingEngine:
             )
 
     def _calculate_tiebreaker_score(self, candidate_data: Dict[str, Any]) -> float:
-        """
-        Calculate a detailed tiebreaker score for differentiating candidates
-        with similar overall scores.
-
-        STRATEGY:
-        - Analyze portfolio depth (# of projects and their diversity)
-        - Evaluate certification depth (# and types of certs/education)
-        - Score skill specialty (depth in specific technical areas)
-        - Check experience continuity (timeline coherence)
-        - Measure resume quality (text richness and detail)
-
-        Returns a decimal value (0-10) that's used as a fractional adjustment
-        to ensure unique scores.
-
-        Args:
-            candidate_data: Full candidate information
-
-        Returns:
-            Tiebreaker adjustment score (0-10)
-        """
+        """Calculate a deterministic tiebreaker score (0-10) to differentiate similar candidates."""
         score = 0.0
 
-        # 1. Portfolio Depth (max 2.5)
-        github_projects = candidate_data.get("projects", [])
-        resume_projects = candidate_data.get("resume_projects", [])
+        github_projects = candidate_data.get("projects", []) or []
+        resume_projects = candidate_data.get("resume_projects", []) or []
         total_projects = len(github_projects) + len(resume_projects)
-        portfolio_score = min((total_projects / 8) * 2.5, 2.5)  # Normalize to 2.5
-        score += portfolio_score
+        score += min((total_projects / 8.0) * 2.5, 2.5)
 
-        # 2. Certification Depth (max 2.0)
         certs = candidate_data.get("certifications", [])
         education = candidate_data.get("education", [])
-        cert_count = (len(certs) if isinstance(certs, list) else (1 if certs else 0))
-        edu_count = (len(education) if isinstance(education, list) else (1 if education else 0))
-        cert_depth_score = min(((cert_count + edu_count) / 5) * 2.0, 2.0)
-        score += cert_depth_score
+        cert_count = len(certs) if isinstance(certs, list) else (1 if certs else 0)
+        edu_count = len(education) if isinstance(education, list) else (1 if education else 0)
+        score += min(((cert_count + edu_count) / 5.0) * 2.0, 2.0)
 
-        # 3. Skill Specialty (max 2.0)
         skills = candidate_data.get("skills", [])
         skill_count = len(skills) if isinstance(skills, list) else 0
-        skill_specialty = min((skill_count / 15) * 2.0, 2.0)  # Depth in multiple skills
-        score += skill_specialty
+        score += min((skill_count / 15.0) * 2.0, 2.0)
 
-        # 4. Experience Continuity (max 2.0)
-        years = candidate_data.get("experience_years", 0)
-        # Longer continuous experience is valued more
-        continuity_score = min((years / 15) * 2.0, 2.0)
-        score += continuity_score
+        years = float(candidate_data.get("experience_years") or 0)
+        score += min((years / 15.0) * 2.0, 2.0)
 
-        # 5. Resume Quality (max 1.5)
         resume_text = candidate_data.get("parsed_resume", "")
         resume_length = len(str(resume_text).split())
-        # More detailed resume (more words) = higher quality indication
-        quality_score = min((resume_length / 500) * 1.5, 1.5)
-        score += quality_score
+        score += min((resume_length / 500.0) * 1.5, 1.5)
 
-        return round(score, 3)  # Return with 3 decimal precision
+        return round(score, 3)
 
     def apply_uniqueness_tiebreaker(
         self, ranking_result: Dict[str, Any], candidate_data: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """
-        Apply tiebreaker adjustment to ensure score uniqueness.
-
-        Args:
-            ranking_result: Initial ranking result with overall_score
-            candidate_data: Full candidate data for tiebreaker analysis
-
-        Returns:
-            Updated ranking result with adjusted unique score
-        """
+        """Apply bounded fractional tiebreaker (+0.00 to +0.99, capped at 100.0)."""
         tiebreaker = self._calculate_tiebreaker_score(candidate_data)
-        
-        # Apply tiebreaker as fractional adjustment (max +0.99 points)
-        adjustment = (tiebreaker / 100) * 0.99
-        adjusted_score = ranking_result["overall_score"] + adjustment
-        
-        # Update the ranking result
+        adjustment = (tiebreaker / 10.0) * 0.99
+        base = float(ranking_result["overall_score"])
+        adjusted_score = min(100.0, base + adjustment)
+
         ranking_result["overall_score"] = round(adjusted_score, 2)
         ranking_result["tiebreaker_score"] = tiebreaker
-        ranking_result["uniqueness_adjustment"] = adjustment
-        
+        ranking_result["uniqueness_adjustment"] = round(adjusted_score - base, 3)
         return ranking_result
 
 
-# ──────────────────────────────────────────────────────────────
-# BATCH-LEVEL CONSISTENCY & UNIQUENESS VALIDATION
-# ──────────────────────────────────────────────────────────────
-
 def check_batch_score_uniqueness(rankings: List[Dict[str, Any]]) -> Dict[str, Any]:
     """
-    Validate that NO two candidates in a batch have the same score.
-    
-    If duplicates are detected, apply micro-adjustments to ensure uniqueness
-    while preserving the relative ranking order.
-    
-    Args:
-        rankings: List of ranking results from all candidates in batch
-        
-    Returns:
-        Validation result with duplicate count, fixed rankings, and report
+    Validate that NO two candidates in a batch share the exact same score.
+    Only adjusts tied groups using minimal 0.01 micro-steps while keeping scores in (0, 100].
     """
     if not rankings:
         return {
@@ -673,67 +560,57 @@ def check_batch_score_uniqueness(rankings: List[Dict[str, Any]]) -> Dict[str, An
             "report": "No rankings to validate",
         }
 
-    # Extract scores and find duplicates
-    scores = [r.get("overall_score", 0) for r in rankings]
-    score_counts = {}
-    duplicates = []
+    fixed_rankings = [r.copy() for r in rankings]
+    scores = [round(float(r.get("overall_score") or 0.0), 2) for r in fixed_rankings]
 
+    score_groups: dict[float, list[int]] = {}
     for idx, score in enumerate(scores):
-        if score not in score_counts:
-            score_counts[score] = []
-        score_counts[score].append(idx)
+        score_groups.setdefault(score, []).append(idx)
 
-    # Identify duplicate scores
-    for score, indices in score_counts.items():
-        if len(indices) > 1:
-            duplicates.extend(indices)
-
-    # If no duplicates, return as-is
-    if not duplicates:
+    duplicate_indices = [idx for indices in score_groups.values() if len(indices) > 1 for idx in indices]
+    if not duplicate_indices:
         return {
             "is_unique": True,
             "duplicate_count": 0,
             "duplicates": [],
-            "fixed_rankings": rankings,
+            "fixed_rankings": fixed_rankings,
             "adjustments_made": 0,
-            "report": f"✓ All {len(rankings)} candidates have unique scores",
+            "report": f"All {len(rankings)} candidates have unique scores",
         }
 
-    # Duplicates found — apply micro-adjustments
-    fixed_rankings = [r.copy() for r in rankings]
+    # Resolve ties strictly downward (or upward near 0) only on tied entries
+    used_scores: set[float] = set()
     adjustments_made = 0
-
-    # Sort by score descending, then by original index
     sorted_indices = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
 
-    for rank, idx in enumerate(sorted_indices):
-        original_score = fixed_rankings[idx]["overall_score"] or 0.0
-        # Apply micro-adjustment: -0.001 per rank position to maintain order
-        adjusted_score = original_score - (rank * 0.001)
-        # Ensure it doesn't go below 0.0
-        adjusted_score = max(0.0, adjusted_score)
-        
-        if abs(adjusted_score - original_score) > 0.0001:
+    for idx in sorted_indices:
+        candidate_score = round(float(fixed_rankings[idx].get("overall_score") or 0.0), 2)
+        original = candidate_score
+        while candidate_score in used_scores:
+            next_down = round(candidate_score - 0.01, 2)
+            if next_down > 0:
+                candidate_score = next_down
+            else:
+                candidate_score = round(candidate_score + 0.01, 2)
+        used_scores.add(candidate_score)
+        if candidate_score != original:
             adjustments_made += 1
+            fixed_rankings[idx]["overall_score"] = candidate_score
+            fixed_rankings[idx]["uniqueness_verified"] = True
+            fixed_rankings[idx]["micro_adjustment"] = round(candidate_score - original, 3)
 
-        fixed_rankings[idx]["overall_score"] = round(adjusted_score, 3)
-        fixed_rankings[idx]["uniqueness_verified"] = True
-        fixed_rankings[idx]["micro_adjustment"] = round(adjusted_score - original_score, 3)
-
-    # Re-validate after adjustments
     new_scores = [r["overall_score"] for r in fixed_rankings]
     is_now_unique = len(new_scores) == len(set(new_scores))
 
-    report = f"Found {len([i for i in duplicates if i < len(rankings)])} candidates with duplicate scores. "
-    if is_now_unique:
-        report += f"Applied {adjustments_made} micro-adjustments. ✓ All scores now unique."
-    else:
-        report += "Warning: Could not fully resolve duplicates."
-
+    report = (
+        f"Resolved {len(duplicate_indices)} tied scores with {adjustments_made} micro-adjustments; all scores unique."
+        if is_now_unique
+        else "Warning: Could not fully resolve score ties."
+    )
     return {
         "is_unique": is_now_unique,
-        "duplicate_count": len(set(duplicates)),
-        "duplicates": list(set(duplicates)),
+        "duplicate_count": len(duplicate_indices),
+        "duplicates": duplicate_indices,
         "fixed_rankings": fixed_rankings,
         "adjustments_made": adjustments_made,
         "report": report,
@@ -741,19 +618,7 @@ def check_batch_score_uniqueness(rankings: List[Dict[str, Any]]) -> Dict[str, An
 
 
 def generate_score_report(rankings: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """
-    Generate a detailed score report showing:
-    - All scores sorted (highest to lowest)
-    - Uniqueness status
-    - Tiebreaker contributions
-    - Ranking stability
-    
-    Args:
-        rankings: List of ranking results
-        
-    Returns:
-        Detailed report dictionary
-    """
+    """Generate a detailed score distribution report for a batch."""
     if not rankings:
         return {
             "total_candidates": 0,
@@ -762,34 +627,34 @@ def generate_score_report(rankings: List[Dict[str, Any]]) -> Dict[str, Any]:
             "score_spread": {"min": None, "max": None, "range": None},
         }
 
-    # Sort by score descending
     sorted_rankings = sorted(
         rankings,
-        key=lambda r: (-r.get("overall_score", 0), r.get("candidate_id", "")),
+        key=lambda r: (-float(r.get("overall_score") or 0), str(r.get("candidate_id", ""))),
     )
 
-    scores = [r.get("overall_score", 0) for r in sorted_rankings]
+    scores = [float(r.get("overall_score") or 0) for r in sorted_rankings]
     unique_scores = len(set(scores)) == len(scores)
 
-    score_summary = []
-    for rank, result in enumerate(sorted_rankings, 1):
-        score_summary.append({
+    score_summary = [
+        {
             "rank": rank,
             "candidate_id": result.get("candidate_id", f"Candidate {rank}"),
             "overall_score": result.get("overall_score", 0),
             "decision": result.get("decision", "UNKNOWN"),
             "tiebreaker_score": result.get("tiebreaker_score", 0),
             "adjustment": result.get("uniqueness_adjustment", 0),
-        })
+        }
+        for rank, result in enumerate(sorted_rankings, 1)
+    ]
 
     return {
         "total_candidates": len(rankings),
         "score_summary": score_summary,
-        "uniqueness_status": "✓ Unique" if unique_scores else "✗ Duplicates Found",
+        "uniqueness_status": "Unique" if unique_scores else "Duplicates Found",
         "score_spread": {
             "min": min(scores) if scores else None,
             "max": max(scores) if scores else None,
-            "range": (max(scores) - min(scores)) if scores else None,
+            "range": round(max(scores) - min(scores), 2) if scores else None,
         },
         "all_scores": sorted(set(scores), reverse=True),
     }

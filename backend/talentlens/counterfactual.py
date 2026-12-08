@@ -7,6 +7,7 @@ from typing import Any
 
 from .models import RankingDecision
 from .ranking import RankingEngine
+from .utils import normalize_skill
 
 logger = logging.getLogger(__name__)
 
@@ -107,14 +108,14 @@ class CounterfactualEngine:
         salary_max = job_requirements.get("salary_max")
         candidate_salary = candidate_data.get("salary_expectation")
         skills = [str(s) for s in (candidate_data.get("skills") or [])]
-        skills_lower = {s.lower().strip() for s in skills}
+        skills_norm = {normalize_skill(s) for s in skills}
         years = float(candidate_data.get("experience_years") or 0)
         projects = candidate_data.get("projects") or []
         resume_projects = candidate_data.get("resume_projects") or []
         certs = list(candidate_data.get("certifications") or [])
 
         # --- Salary gate ---
-        salary_ok, _ = self.ranking._check_salary(candidate_salary, salary_min, salary_max)
+        salary_ok, _, salary_status = self.ranking._check_salary(candidate_salary, salary_min, salary_max)
         if not salary_ok and (salary_min is not None or salary_max is not None):
             if salary_min is not None and salary_max is not None:
                 mid = (float(salary_min) + float(salary_max)) / 2.0
@@ -123,7 +124,7 @@ class CounterfactualEngine:
             else:
                 mid = float(salary_max)  # type: ignore[arg-type]
 
-            if candidate_salary is None:
+            if salary_status == "missing_expectation":
                 label = "Provide salary expectation within band"
                 explanation = (
                     f"Salary is missing (needs clarification). "
@@ -154,13 +155,13 @@ class CounterfactualEngine:
         missing = [
             skill
             for skill in required_skills
-            if skill and skill.lower().strip() not in skills_lower
+            if skill and normalize_skill(skill) not in skills_norm
         ]
         for skill in missing[:2]:
             def make_skill_apply(skill_name: str):
                 def apply_skill(data: dict[str, Any]) -> dict[str, Any]:
                     current = list(data.get("skills") or [])
-                    if skill_name.lower() not in {s.lower() for s in current}:
+                    if normalize_skill(skill_name) not in {normalize_skill(s) for s in current}:
                         current.append(skill_name)
                     data["skills"] = current
                     return data
@@ -190,7 +191,8 @@ class CounterfactualEngine:
                         "stars": 25,
                         "forks": 5,
                         "language": "Python",
-                        "readme_quality_score": 80,
+                        "commit_frequency": "active",
+                        "readme_quality_score": 85,
                     },
                     {
                         "name": "supporting-library",
@@ -198,7 +200,8 @@ class CounterfactualEngine:
                         "stars": 12,
                         "forks": 2,
                         "language": "TypeScript",
-                        "readme_quality_score": 70,
+                        "commit_frequency": "active",
+                        "readme_quality_score": 80,
                     },
                 ]
                 return data

@@ -37,7 +37,6 @@ class Settings(BaseSettings):
     # Sign up free at https://resend.com — 3,000 emails/month free tier
     RESEND_API_KEY: str = ""
     PLATFORM_FROM_EMAIL: str = "TalentLens <notifications@talentlens.app>"
-    PLATFORM_COMPANY_NAME: str = "TalentLens"
 
     # Application
     APP_NAME: str = "TalentLens"
@@ -51,10 +50,8 @@ class Settings(BaseSettings):
     LOCAL_LLM_TIMEOUT_SECONDS: int = 45
     LOCAL_LLM_DEFAULT_MODEL: str = ""
     LOCAL_LLM_TEMPERATURE: float = 0.1
-    LOCAL_LLM_EXTRA_MODELS: str = "[]"
 
     OLLAMA_BASE_URL: str = "http://127.0.0.1:11434"
-    GOOGLE_LOCAL_BASE_URL: str = "http://127.0.0.1:8001"
 
     # Cloud API Keys (from .env — these are server-level defaults only).
     # HRs can also supply keys per-session via the frontend; those ephemeral
@@ -66,14 +63,11 @@ class Settings(BaseSettings):
 
     # Security
     SECRET_KEY: str = ""
-    ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     API_KEY: str = ""
     MAX_UPLOAD_BYTES: int = 10 * 1024 * 1024
     MAX_UPLOAD_FILES: int = 50
     RATE_LIMIT_REQUESTS: int = 120
     RATE_LIMIT_WINDOW_SECONDS: int = 60
-    ENABLE_MOCK_VALIDATION: bool = False
     ENABLE_HSTS: bool = False
     HSTS_MAX_AGE: int = 31536000
     CONTENT_SECURITY_POLICY: str = (
@@ -96,6 +90,7 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(
         env_file=_find_env_file(),
+        env_file_encoding="utf-8-sig",
         case_sensitive=True,
         extra="ignore",
     )
@@ -169,19 +164,6 @@ def get_api_key_for_provider(provider_id: str, ephemeral_keys: dict | None = Non
 
     # Fall back to server-level key
     return getattr(settings, env_attr, "")
-
-
-def validate_api_keys(settings_obj: "Settings", provider_id: str, ephemeral_keys: dict | None = None):
-    """Manual check for API keys based on provider."""
-    if provider_id in ("builtin", "ollama"):
-        return  # No API key needed
-
-    key = get_api_key_for_provider(provider_id, ephemeral_keys)
-    if not key:
-        raise ValueError(
-            f"No API key available for {provider_id}. "
-            f"Please enter your key in the Settings panel, or use the free built-in engine."
-        )
 
 
 settings = Settings()

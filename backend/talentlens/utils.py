@@ -1,18 +1,62 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import uuid
-from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 
-EMAIL_RE = re.compile(r"([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)")
-PHONE_RE = re.compile(r"(\+?\d[\d\s().-]{7,}\d)")
+EMAIL_RE = re.compile(r"([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)")
+# Phone candidate: optional country code, optional area code, digit groups with separators
+PHONE_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(\+?\d{1,3}[\s.-]?(?:\(\d{2,5}\)|\d{2,5})[\s.-]?\d{3,5}[\s.-]?\d{3,5}"
+    r"|\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4})"
+    r"(?![A-Za-z0-9])"
+)
+_YEAR_RANGE_RE = re.compile(r"^\s*(?:19|20)\d{2}\s*[-–—.\s]+\s*(?:19|20)\d{2}\s*$")
 URL_RE = re.compile(r"((?:https?://|www\.)[^\s)>\]]+)", re.IGNORECASE)
 GITHUB_RE = re.compile(r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+)(?:/([A-Za-z0-9_.-]+))?", re.IGNORECASE)
 PORTFOLIO_HINTS = ("portfolio", "behance", "dribbble", "notion.site", "vercel.app", "netlify.app", "webflow.io")
+
+SKILL_ALIASES: dict[str, str] = {
+    "js": "javascript",
+    "ts": "typescript",
+    "py": "python",
+    "reactjs": "react",
+    "react.js": "react",
+    "nextjs": "next.js",
+    "nodejs": "node.js",
+    "expressjs": "express",
+    "postgres": "postgresql",
+    "psql": "postgresql",
+    "k8s": "kubernetes",
+    "sklearn": "scikit-learn",
+    "scikit learn": "scikit-learn",
+    "tailwindcss": "tailwind",
+    "tailwind css": "tailwind",
+    "golang": "go",
+    "csharp": "c#",
+    "cpp": "c++",
+    "dotnet": ".net",
+    "restful": "rest api",
+    "restful api": "rest api",
+    "restful apis": "rest api",
+    "rest apis": "rest api",
+    "cicd": "ci/cd",
+    "ci cd": "ci/cd",
+    "ml": "machine learning",
+    "dl": "deep learning",
+    "ui ux": "ui/ux",
+    "vuejs": "vue.js",
+    "vue": "vue.js",
+    "angularjs": "angular",
+    "hf": "hugging face",
+    "huggingface": "hugging face",
+    "llms": "llm",
+    "large language models": "llm",
+    "springboot": "spring boot",
+    "dsa": "data structures",
+}
 
 
 def compact_whitespace(value: str) -> str:
@@ -21,9 +65,7 @@ def compact_whitespace(value: str) -> str:
 
 def normalize_skill(skill: str) -> str:
     normalized = compact_whitespace(skill).lower()
-    normalized = normalized.replace("js", "javascript") if normalized == "js" else normalized
-    normalized = normalized.replace("ts", "typescript") if normalized == "ts" else normalized
-    return normalized
+    return SKILL_ALIASES.get(normalized, normalized)
 
 
 def unique_preserve_order(values: Iterable[str]) -> list[str]:
@@ -33,7 +75,7 @@ def unique_preserve_order(values: Iterable[str]) -> list[str]:
         cleaned = compact_whitespace(value)
         if not cleaned:
             continue
-        key = cleaned.lower()
+        key = normalize_skill(cleaned)
         if key in seen:
             continue
         seen.add(key)
@@ -41,16 +83,17 @@ def unique_preserve_order(values: Iterable[str]) -> list[str]:
     return result
 
 
-def safe_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=True, default=str)
-
-
-def stable_hash(text: str) -> str:
-    return hashlib.sha256((text or "").encode("utf-8", errors="ignore")).hexdigest()
-
-
-def candidate_id(prefix: str = "cand") -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:12]}"
+def extract_phone_matches(text: str) -> list[str]:
+    """Return realistic phone strings while rejecting year ranges like 2019-2023."""
+    matches: list[str] = []
+    for raw in PHONE_RE.findall(text or ""):
+        candidate = compact_whitespace(raw)
+        if _YEAR_RANGE_RE.match(candidate):
+            continue
+        digits = re.sub(r"\D", "", candidate)
+        if 9 <= len(digits) <= 15:
+            matches.append(candidate)
+    return matches
 
 
 def alias_from_index(index: int) -> str:
@@ -60,6 +103,14 @@ def alias_from_index(index: int) -> str:
 def sanitize_filename(name: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name.strip())
     return safe or f"resume_{uuid.uuid4().hex[:8]}"
+
+
+def sanitize_csv_cell(value: Any) -> str:
+    """Neutralize spreadsheet formula injection (=, +, -, @, tab, CR)."""
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
 
 
 def safe_format(template: str, **kwargs: object) -> str:
@@ -76,15 +127,32 @@ def parse_salary_value(raw_value: str | None) -> float | None:
     if not raw_value:
         return None
 
+    cleaned = raw_value.lower().strip()
     match = re.search(
-        r"(?P<number>\d+(?:[.,]\d+)?)\s*(?P<unit>k|m|lpa|lakh|lakhs|lac|crore|cr)?",
-        raw_value.lower(),
+        r"(?P<number>\d+(?:,\d+)*(?:\.\d+)?)\s*(?P<unit>k|m|lpa|lakh|lakhs|lac|crore|cr)?\b",
+        cleaned,
     )
     if not match:
         return None
 
-    number = float(match.group("number").replace(",", ""))
+    num_str = match.group("number")
     unit = (match.group("unit") or "").lower()
+
+    # Handle European decimal comma like "15,5 lpa" vs grouped thousands "1,200,000" / "12,50,000"
+    if "," in num_str and "." not in num_str:
+        parts = num_str.split(",")
+        if len(parts) == 2 and len(parts[1]) in (1, 2) and unit:
+            num_str = f"{parts[0]}.{parts[1]}"
+        else:
+            num_str = num_str.replace(",", "")
+    else:
+        num_str = num_str.replace(",", "")
+
+    try:
+        number = float(num_str)
+    except ValueError:
+        return None
+
     multipliers = {
         "k": 1_000,
         "m": 1_000_000,
@@ -96,10 +164,6 @@ def parse_salary_value(raw_value: str | None) -> float | None:
         "cr": 10_000_000,
     }
     return number * multipliers.get(unit, 1)
-
-
-def read_text_safely(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="ignore")
 
 
 def guess_portfolio_url(urls: Iterable[str]) -> str | None:

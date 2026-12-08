@@ -18,6 +18,13 @@ export interface CounterfactualLever {
   explanation: string;
 }
 
+export interface AuditLogEntry {
+  timestamp: string;
+  step: string;
+  status: string;
+  details: string;
+}
+
 export interface CandidateAudit {
   overview: string;
   decision: string;
@@ -29,7 +36,7 @@ export interface CandidateAudit {
   duplicate_cluster: string[];
   salary_gate: string;
   notes: string[];
-  log_entries: string[];
+  log_entries: Array<AuditLogEntry | string>;
 }
 
 export interface CandidateCommunication {
@@ -44,7 +51,7 @@ export interface GitHubRepo {
   url?: string | null;
   stars: number;
   forks: number;
-  commit_frequency: number;
+  commit_frequency?: string | number | null;
   primary_language?: string | null;
   readme_quality_score: number;
 }
@@ -95,12 +102,15 @@ export interface Candidate {
   score: number;
   decision: string;
   summary: string;
+  matched_skills?: string[];
+  missing_skills?: string[];
   missing_info_flags: string[];
   interview_questions: string[];
   communication?: CandidateCommunication | null;
   audit?: CandidateAudit | null;
   counterfactuals?: CounterfactualLever[];
   github?: GitHubAnalysis | null;
+  redacted_preview?: string | null;
   file_name: string;
   stored_file?: string | null;
   error?: string | null;
@@ -116,6 +126,9 @@ export interface SalaryRange {
 
 export interface BatchSummary {
   role: string;
+  job_description?: string | null;
+  required_skills?: string[];
+  preferred_skills?: string[];
   salary_range: SalaryRange;
   total_files: number;
   processed_candidates: number;
@@ -128,6 +141,17 @@ export interface BatchSummary {
   selected_model_label?: string | null;
   generated_at: string;
   fairness_highlights: string[];
+}
+
+export interface BatchListItem {
+  id: string;
+  job_title: string;
+  salary_min?: number | null;
+  salary_max?: number | null;
+  required_skills: string[];
+  preferred_skills: string[];
+  candidate_count: number;
+  created_at: string;
 }
 
 export interface ProcessResponse {
@@ -147,8 +171,7 @@ export interface EphemeralKeys {
 export interface EmailStatus {
   configured: boolean;
   provider: 'resend' | 'smtp' | 'none';
-  server?: string;
-  port?: number;
   from_email: string | null;
+  auto_send_allowed: boolean;
   note: string;
 }

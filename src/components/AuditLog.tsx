@@ -1,27 +1,38 @@
-import React from 'react';
 import { motion, useReducedMotion } from 'motion/react';
-import { CandidateAudit, CounterfactualLever, ScoreFactor } from '../types';
-import { Target, CheckCircle2, Briefcase, Github, Award, Sparkles, ArrowRight } from 'lucide-react';
+import { AuditLogEntry, CandidateAudit, CounterfactualLever, ScoreFactor } from '../types';
+import { Target, CheckCircle2, Briefcase, Github, Award, Sparkles, ArrowRight, ShieldCheck, Flag, GitFork, Clock } from 'lucide-react';
 
 function factorIcon(factor: string) {
   switch (factor.toLowerCase()) {
-    case 'skill': return CheckCircle2;
-    case 'experience': return Briefcase;
+    case 'skill':
+    case 'skill_match':
+      return CheckCircle2;
+    case 'experience':
+      return Briefcase;
     case 'project_quality':
-    case 'projects': return Github;
-    case 'certifications': return Award;
-    default: return Target;
+    case 'projects':
+      return Github;
+    case 'certifications':
+      return Award;
+    default:
+      return Target;
   }
 }
 
 function factorColor(factor: string) {
   switch (factor.toLowerCase()) {
-    case 'skill': return { text: 'text-emerald-400', bar: 'from-emerald-400 to-teal-400', track: 'bg-emerald-500/10' };
-    case 'experience': return { text: 'text-cyan-400', bar: 'from-cyan-400 to-sky-400', track: 'bg-cyan-500/10' };
+    case 'skill':
+    case 'skill_match':
+      return { text: 'text-emerald-400', bar: 'from-emerald-400 to-teal-400', track: 'bg-emerald-500/10' };
+    case 'experience':
+      return { text: 'text-cyan-400', bar: 'from-cyan-400 to-sky-400', track: 'bg-cyan-500/10' };
     case 'project_quality':
-    case 'projects': return { text: 'text-amber-400', bar: 'from-amber-400 to-orange-400', track: 'bg-amber-500/10' };
-    case 'certifications': return { text: 'text-emerald-400', bar: 'from-emerald-300 to-cyan-400', track: 'bg-emerald-500/10' };
-    default: return { text: 'text-cyan-400', bar: 'from-cyan-400 to-teal-400', track: 'bg-cyan-500/10' };
+    case 'projects':
+      return { text: 'text-amber-400', bar: 'from-amber-400 to-orange-400', track: 'bg-amber-500/10' };
+    case 'certifications':
+      return { text: 'text-emerald-400', bar: 'from-emerald-300 to-cyan-400', track: 'bg-emerald-500/10' };
+    default:
+      return { text: 'text-cyan-400', bar: 'from-cyan-400 to-teal-400', track: 'bg-cyan-500/10' };
   }
 }
 
@@ -121,6 +132,7 @@ function CounterfactualPanel({ levers }: { levers: CounterfactualLever[] }) {
         {levers.map((lever, index) => {
           const deltaPositive = lever.delta >= 0;
           const deltaWidth = Math.min(100, Math.abs(lever.delta) * 2);
+          const decisionChanged = lever.predicted_decision !== lever.current_decision;
           return (
             <motion.li
               key={lever.id}
@@ -131,7 +143,14 @@ function CounterfactualPanel({ levers }: { levers: CounterfactualLever[] }) {
             >
               <div className="flex flex-wrap items-start justify-between gap-3 mb-2">
                 <div>
-                  <p className="text-sm font-semibold text-stone-100">{lever.label}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="text-sm font-semibold text-stone-100">{lever.label}</p>
+                    {decisionChanged && (
+                      <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-emerald-300">
+                        Decision Change
+                      </span>
+                    )}
+                  </div>
                   <p className="mt-1 text-[11px] uppercase tracking-wider text-stone-500">{lever.category}</p>
                 </div>
                 <div className="text-right">
@@ -175,6 +194,17 @@ function CounterfactualPanel({ levers }: { levers: CounterfactualLever[] }) {
   );
 }
 
+function formatLogEntry(entry: AuditLogEntry | string): { step: string; details: string; status?: string } {
+  if (typeof entry === 'string') {
+    return { step: 'log', details: entry };
+  }
+  return {
+    step: (entry.step || 'step').replace(/_/g, ' '),
+    details: entry.details || '',
+    status: entry.status,
+  };
+}
+
 export function AuditLog({
   audit,
   counterfactuals = [],
@@ -199,6 +229,11 @@ export function AuditLog({
   }
 
   const factors = audit.factor_contributions || [];
+  const anonymization = audit.anonymization || [];
+  const matchedSkills = audit.matched_skills || [];
+  const fairnessFlags = audit.notes || [];
+  const duplicateCluster = audit.duplicate_cluster || [];
+  const logEntries = audit.log_entries || [];
 
   const timeline = [
     {
@@ -225,6 +260,59 @@ export function AuditLog({
   return (
     <div className="space-y-8">
       <CounterfactualPanel levers={levers} />
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="glass-panel rounded-2xl p-5 space-y-3">
+          <h4 className="font-display font-semibold text-xs text-stone-200 uppercase tracking-wider flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            PII Redacted Before Scoring
+          </h4>
+          {anonymization.length > 0 ? (
+            <div className="flex flex-wrap gap-2">
+              {anonymization.map((item) => (
+                <span key={item} className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+                  {item.replace(/_/g, ' ')}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-stone-500">No direct PII markers detected in resume text.</p>
+          )}
+          {audit.salary_gate && (
+            <p className="text-[11px] text-stone-400 pt-1">
+              Salary Gate: <span className="font-semibold text-stone-200">{audit.salary_gate.replace(/_/g, ' ')}</span>
+            </p>
+          )}
+        </div>
+
+        <div className="glass-panel rounded-2xl p-5 space-y-3">
+          <h4 className="font-display font-semibold text-xs text-stone-200 uppercase tracking-wider flex items-center gap-2">
+            <Flag className="w-4 h-4 text-amber-400" />
+            Fairness Flags & Evidence
+          </h4>
+          {fairnessFlags.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {fairnessFlags.map((flag) => (
+                <span key={flag} className="rounded-lg border border-stone-800 bg-stone-900/60 px-2.5 py-1 text-[11px] text-stone-300">
+                  {flag.replace(/_/g, ' ')}
+                </span>
+              ))}
+            </div>
+          )}
+          {matchedSkills.length > 0 && (
+            <p className="text-[11px] text-emerald-400/90">
+              Matched required skills: {matchedSkills.join(', ')}
+            </p>
+          )}
+          {duplicateCluster.length > 0 && (
+            <p className="text-[11px] text-cyan-300 flex items-center gap-1.5">
+              <GitFork className="w-3.5 h-3.5" />
+              Merged duplicates: {duplicateCluster.join(', ')}
+            </p>
+          )}
+        </div>
+      </div>
+
       <FactorBars factors={factors} />
 
       <div className="relative space-y-8 before:absolute before:inset-0 before:ml-6 before:-translate-x-px md:before:mx-auto md:before:translate-x-0 before:h-full before:w-0.5 before:bg-gradient-to-b before:from-transparent before:via-stone-850 before:to-transparent">
@@ -250,6 +338,31 @@ export function AuditLog({
           </motion.div>
         ))}
       </div>
+
+      {logEntries.length > 0 && (
+        <div className="glass-panel rounded-2xl p-5 space-y-3">
+          <h4 className="font-display font-semibold text-xs text-stone-200 uppercase tracking-wider flex items-center gap-2">
+            <Clock className="w-4 h-4 text-cyan-400" />
+            Pipeline Audit Events
+          </h4>
+          <ul className="space-y-2 text-xs text-stone-400">
+            {logEntries.map((entry, idx) => {
+              const formatted = formatLogEntry(entry);
+              return (
+                <li key={idx} className="rounded-xl border border-stone-850/70 bg-stone-950/40 px-4 py-2.5 flex flex-wrap items-baseline justify-between gap-2">
+                  <span>
+                    <span className="font-semibold uppercase tracking-wider text-stone-300 mr-2">[{formatted.step}]</span>
+                    {formatted.details}
+                  </span>
+                  {formatted.status && (
+                    <span className="text-[10px] uppercase tracking-wider text-emerald-400 font-semibold">{formatted.status}</span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
     </div>
   );
 }

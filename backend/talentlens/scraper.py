@@ -1,13 +1,19 @@
 """GitHub repository scraper service."""
+from __future__ import annotations
+
 import logging
-import requests
-from bs4 import BeautifulSoup
-from typing import Optional, Dict, Any, List
+import math
 import re
 import time
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
-from .settings import settings
+import requests
+from bs4 import BeautifulSoup
+
 from .security import validate_github_username
+from .settings import settings
+from .utils import unique_preserve_order
 
 logger = logging.getLogger(__name__)
 
@@ -17,77 +23,96 @@ class GitHubScraper:
 
     def __init__(self):
         self.timeout = settings.GITHUB_SCRAPE_TIMEOUT
-        self.fallback_api = settings.GITHUB_FALLBACK_API
+        self.fallback_api = settings.GITHUB_FALLBACK_API.rstrip("/")
 
     def analyze_profile(self, github_url: str) -> Dict[str, Any]:
         """
         Analyze GitHub profile and scrape repositories.
-        
+
         Uses a multi-tier fallback strategy:
         1. GitHub REST API (public, 60 req/hr unauthenticated)
-        2. Direct HTML scraping (no rate limit, but fragile)
+        2. Direct HTML scraping (no rate limit, best effort)
         3. External fallback API (githubrepoanalyser)
-        
-        Args:
-            github_url: URL to GitHub profile
-            
-        Returns:
-            Dictionary with GitHub profile data and repositories
         """
         if not github_url or not self._is_valid_github_url(github_url):
             return self._empty_response()
 
         try:
-            # Extract username from URL
             username = self._extract_username(github_url)
             if not username:
                 return self._empty_response()
 
-            # Try to extract email from the GitHub user profile API
-            github_email = self._extract_user_email(username)
+            canonical_url = f"https://github.com/{username}"
 
-            # Tier 1: GitHub REST API
-            repos = self._scrape_repos_api(username)
+            # Tier 1: GitHub REST API (repositories first to preserve unauthenticated quota)
+            repos, api_rate_limited = self._scrape_repos_api(username)
+            github_email: Optional[str] = None
             if repos:
-                logger.info(f"GitHub data for {username} via REST API ({len(repos)} repos)")
-                return {
-                    "username": username,
-                    "github_url": github_url,
-                    "email": github_email,
-                    "repositories": repos,
-                    "source": "github_api",
-                    "profile_quality_score": self._score_profile(repos),
-                }
+                if not api_rate_limited:
+                    github_email = self._extract_user_email(username)
+                logger.info("GitHub data for %s via REST API (%d repos)", username, len(repos))
+                return self._build_success_response(
+                    username=username,
+                    github_url=canonical_url,
+                    email=github_email,
+                    repos=repos,
+                    source="github_api",
+                )
 
             # Tier 2: Direct HTML scraping
-            logger.info(f"GitHub API failed for {username}, trying HTML scrape")
+            logger.info("GitHub API returned no repos for %s, trying HTML scrape", username)
             repos = self._scrape_repos_html(username)
             if repos:
-                logger.info(f"GitHub data for {username} via HTML scrape ({len(repos)} repos)")
-                return {
-                    "username": username,
-                    "github_url": github_url,
-                    "email": github_email,
-                    "repositories": repos,
-                    "source": "html_scrape",
-                    "profile_quality_score": self._score_profile(repos),
-                }
+                logger.info("GitHub data for %s via HTML scrape (%d repos)", username, len(repos))
+                return self._build_success_response(
+                    username=username,
+                    github_url=canonical_url,
+                    email=None,
+                    repos=repos,
+                    source="html_scrape",
+                )
 
-            # Tier 3: Fallback API with retry
-            logger.info(f"HTML scrape failed for {username}, trying fallback API")
-            result = self._scrape_fallback_with_retry(github_url, retries=2)
+            # Tier 3: External fallback API with retry
+            logger.info("HTML scrape returned no repos for %s, trying fallback API", username)
+            result = self._scrape_fallback_with_retry(canonical_url, username=username, retries=1)
             if result and result.get("repositories"):
-                result["email"] = github_email
                 return result
 
-            logger.warning(f"All GitHub scraping methods failed for {username}")
-            resp = self._empty_response()
-            resp["email"] = github_email
-            return resp
+            logger.warning("All GitHub scraping methods failed for %s", username)
+            note = (
+                "GitHub API rate limit reached; repositories could not be fetched automatically."
+                if api_rate_limited
+                else "No public repositories could be retrieved for this GitHub profile."
+            )
+            return self._empty_response(fallback_url=canonical_url, note=note, username=username)
 
         except Exception as e:
-            logger.error(f"Error analyzing GitHub profile {github_url}: {str(e)}")
-            return self._empty_response()
+            logger.error("Error analyzing GitHub profile %s: %s", github_url, str(e))
+            return self._empty_response(note="GitHub profile analysis failed.")
+
+    def _build_success_response(
+        self,
+        *,
+        username: str,
+        github_url: str,
+        email: Optional[str],
+        repos: List[Dict[str, Any]],
+        source: str,
+    ) -> Dict[str, Any]:
+        languages = unique_preserve_order([r.get("language") or "" for r in repos if r.get("language")])
+        descriptions = [r["description"] for r in repos if r.get("description")][:6]
+        return {
+            "username": username,
+            "github_url": github_url,
+            "email": email,
+            "repositories": repos,
+            "primary_languages": languages,
+            "project_descriptions": descriptions,
+            "source": source,
+            "fallback_url": github_url,
+            "note": None,
+            "profile_quality_score": round(self._score_profile(repos), 1),
+        }
 
     def _extract_user_email(self, username: str) -> Optional[str]:
         """Extract public email from GitHub user profile API."""
@@ -96,74 +121,97 @@ class GitHubScraper:
             headers = {"User-Agent": "TalentLens-HR-Assistant"}
             response = requests.get(api_url, headers=headers, timeout=self.timeout)
             if response.status_code == 200:
-                data = response.json()
-                email = data.get("email")
+                email = response.json().get("email")
                 if email:
-                    logger.info(f"Extracted email {email} from GitHub profile for {username}")
+                    logger.info("Extracted email from GitHub profile for %s", username)
                     return email
         except Exception as e:
-            logger.warning(f"Could not extract email from GitHub for {username}: {e}")
+            logger.warning("Could not extract email from GitHub for %s: %s", username, e)
         return None
 
-    def _scrape_repos_api(self, username: str, max_repos: int = 10) -> List[Dict[str, Any]]:
-        """
-        Fetch repositories from GitHub REST API.
-        
-        Args:
-            username: GitHub username
-            max_repos: Maximum number of repos to fetch
-            
-        Returns:
-            List of repository data
-        """
+    @staticmethod
+    def _estimate_repo_quality_from_api(repo: Dict[str, Any]) -> float:
+        """Compute deterministic repository completeness/quality score (0-100) from API metadata."""
+        score = 35.0  # Base score for an existing public repository
+        if repo.get("description"):
+            desc_len = len(str(repo.get("description") or "").strip())
+            score += 20.0 if desc_len >= 30 else 12.0
+        if repo.get("language"):
+            score += 12.0
+        topics = repo.get("topics") or []
+        if topics:
+            score += min(len(topics) * 3.0, 10.0)
+        if repo.get("homepage"):
+            score += 8.0
+        if repo.get("license"):
+            score += 5.0
+        if int(repo.get("size") or 0) > 50:
+            score += 5.0
+        if not repo.get("archived"):
+            pushed_at = repo.get("pushed_at")
+            if pushed_at:
+                try:
+                    pushed_dt = datetime.fromisoformat(str(pushed_at).replace("Z", "+00:00"))
+                    age_days = (datetime.now(timezone.utc) - pushed_dt).days
+                    if age_days <= 180:
+                        score += 10.0
+                    elif age_days <= 365:
+                        score += 5.0
+                except ValueError:
+                    pass
+        else:
+            score -= 10.0
+        if repo.get("fork") and int(repo.get("stargazers_count") or 0) == 0:
+            score -= 15.0
+        return round(max(10.0, min(100.0, score)), 1)
+
+    def _scrape_repos_api(self, username: str, max_repos: int = 10) -> tuple[List[Dict[str, Any]], bool]:
+        """Fetch repositories from GitHub REST API, prioritizing original non-fork work."""
         try:
-            api_url = f"https://api.github.com/users/{username}/repos?sort=updated&per_page={max_repos}"
+            api_url = f"https://api.github.com/users/{username}/repos?sort=pushed&per_page={max(max_repos, 15)}"
             headers = {"User-Agent": "TalentLens-HR-Assistant"}
             response = requests.get(api_url, headers=headers, timeout=self.timeout)
-            
+
             if response.status_code == 200:
                 repos_data = response.json()
-                repos = []
-                for repo in repos_data[:max_repos]:
-                    if isinstance(repo, dict):
-                        repos.append({
-                            "name": repo.get("name", "unknown"),
-                            "url": repo.get("html_url", f"https://github.com/{username}/{repo.get('name')}"),
-                            "description": repo.get("description"),
-                            "language": repo.get("language"),
-                            "stars": repo.get("stargazers_count", 0),
-                            "forks": repo.get("forks_count", 0),
-                            "readme_quality_score": 75.0,  # Default reasonable score
-                            "commit_frequency": "active" if not repo.get("archived") else "archived",
-                        })
-                return repos
-            
-            # If rate limited (403) or not found (404), return empty to allow fallback
-            logger.warning(f"GitHub API returned status {response.status_code} for {username}")
-            return []
+                if not isinstance(repos_data, list):
+                    return [], False
+
+                # Prefer original (non-fork) repos, falling back to forks only if needed
+                originals = [r for r in repos_data if isinstance(r, dict) and not r.get("fork")]
+                forks = [r for r in repos_data if isinstance(r, dict) and r.get("fork")]
+                ordered = (originals + forks)[:max_repos]
+
+                repos: List[Dict[str, Any]] = []
+                for repo in ordered:
+                    repos.append({
+                        "name": repo.get("name", "unknown"),
+                        "url": repo.get("html_url", f"https://github.com/{username}/{repo.get('name')}"),
+                        "description": repo.get("description"),
+                        "language": repo.get("language"),
+                        "stars": int(repo.get("stargazers_count") or 0),
+                        "forks": int(repo.get("forks_count") or 0),
+                        "readme_quality_score": self._estimate_repo_quality_from_api(repo),
+                        "commit_frequency": "archived" if repo.get("archived") else "active",
+                    })
+                return repos, False
+
+            rate_limited = response.status_code in (403, 429)
+            logger.warning("GitHub API returned status %s for %s", response.status_code, username)
+            return [], rate_limited
 
         except requests.exceptions.Timeout:
-            logger.warning(f"GitHub API timeout for {username}")
-            return []
+            logger.warning("GitHub API timeout for %s", username)
+            return [], False
         except requests.exceptions.ConnectionError:
-            logger.warning(f"GitHub API connection error for {username}")
-            return []
+            logger.warning("GitHub API connection error for %s", username)
+            return [], False
         except Exception as e:
-            logger.error(f"Error fetching GitHub profile via API for {username}: {str(e)}")
-            return []
+            logger.error("Error fetching GitHub profile via API for %s: %s", username, str(e))
+            return [], False
 
     def _scrape_repos_html(self, username: str, max_repos: int = 10) -> List[Dict[str, Any]]:
-        """
-        Scrape repositories from a GitHub profile page via HTML.
-        This is a fallback when the API is rate-limited.
-
-        Args:
-            username: GitHub username
-            max_repos: Maximum repos to return
-
-        Returns:
-            List of repository data
-        """
+        """Scrape repositories from a GitHub profile page via HTML as a rate-limit fallback."""
         try:
             profile_url = f"https://github.com/{username}?tab=repositories"
             headers = {"User-Agent": "Mozilla/5.0 (compatible; TalentLens)"}
@@ -190,7 +238,6 @@ class GitHubScraper:
                     lang_tag = elem.find("span", {"itemprop": "programmingLanguage"})
                     language = lang_tag.get_text(strip=True) if lang_tag else None
 
-                    # Stars from the page
                     star_tag = elem.find("a", href=re.compile(r"/stargazers"))
                     stars = 0
                     if star_tag:
@@ -203,6 +250,7 @@ class GitHubScraper:
                         fork_text = fork_tag.get_text(strip=True).replace(",", "")
                         forks = int(re.sub(r"\D", "", fork_text) or 0)
 
+                    quality = 45.0 + (20.0 if description else 0.0) + (10.0 if language else 0.0)
                     repos.append({
                         "name": name,
                         "url": url,
@@ -210,7 +258,7 @@ class GitHubScraper:
                         "language": language,
                         "stars": stars,
                         "forks": forks,
-                        "readme_quality_score": 50.0,  # Conservative estimate for HTML scrape
+                        "readme_quality_score": min(100.0, quality),
                         "commit_frequency": "unknown",
                     })
                 except Exception:
@@ -219,251 +267,93 @@ class GitHubScraper:
             return repos
 
         except requests.exceptions.Timeout:
-            logger.warning(f"HTML scrape timeout for {username}")
+            logger.warning("HTML scrape timeout for %s", username)
             return []
         except Exception as e:
-            logger.warning(f"HTML scrape failed for {username}: {e}")
+            logger.warning("HTML scrape failed for %s: %s", username, e)
             return []
-
-    def _scrape_repo_details(self, repo_url: str) -> Optional[Dict[str, Any]]:
-        """
-        Scrape individual repository details.
-        
-        Args:
-            repo_url: Repository URL
-            
-        Returns:
-            Dictionary with repository data
-        """
-        try:
-            response = requests.get(repo_url, timeout=self.timeout)
-            response.raise_for_status()
-            
-            soup = BeautifulSoup(response.content, "html.parser")
-            
-            # Extract basic info
-            name = repo_url.split("/")[-1]
-            description = self._extract_description(soup)
-            language = self._extract_language(soup)
-            
-            # Extract stars and forks
-            stars = self._extract_count(soup, "stargazers")
-            forks = self._extract_count(soup, "network/members")
-            
-            # Score README quality
-            readme_quality = self._score_readme(soup)
-            
-            # Estimate commit frequency
-            commit_frequency = self._estimate_commit_frequency(soup)
-            
-            return {
-                "name": name,
-                "url": repo_url,
-                "description": description,
-                "language": language,
-                "stars": stars,
-                "forks": forks,
-                "readme_quality_score": readme_quality,
-                "commit_frequency": commit_frequency,
-            }
-
-        except Exception as e:
-            logger.warning(f"Error scraping repo details for {repo_url}: {str(e)}")
-            return None
-
-    def _score_readme(self, soup: BeautifulSoup) -> float:
-        """
-        Score README quality (0-100) based on multiple factors.
-        
-        Args:
-            soup: BeautifulSoup object of repository page
-            
-        Returns:
-            README quality score (0-100)
-        """
-        score = 0.0
-        
-        try:
-            # Look for README content
-            readme = soup.find("article", {"class": "markdown-body"})
-            if not readme:
-                return score
-
-            content = readme.get_text()
-            
-            # Length check (30 points)
-            if len(content) > 1000:
-                score += 30
-            elif len(content) > 500:
-                score += 20
-            elif len(content) > 100:
-                score += 10
-
-            # Structure check (20 points)
-            headers = soup.find_all(re.compile("^h[1-6]$"))
-            if len(headers) > 3:
-                score += 20
-            elif len(headers) > 1:
-                score += 10
-
-            # Code examples (20 points)
-            code_blocks = soup.find_all("pre")
-            if len(code_blocks) > 2:
-                score += 20
-            elif len(code_blocks) > 0:
-                score += 10
-
-            # Badges (15 points)
-            if "badge" in content.lower() or soup.find("img", {"alt": re.compile(".*badge.*")}):
-                score += 15
-
-            # Links and references (15 points)
-            links = readme.find_all("a")
-            if len(links) > 3:
-                score += 15
-            elif len(links) > 0:
-                score += 7
-
-        except Exception as e:
-            logger.warning(f"Error scoring README: {str(e)}")
-
-        return min(score, 100.0)
-
-    def _extract_description(self, soup: BeautifulSoup) -> Optional[str]:
-        """Extract repository description."""
-        try:
-            desc_elem = soup.find("p", {"class": "f4 text-normal"})
-            if desc_elem:
-                return desc_elem.get_text(strip=True)
-        except Exception:
-            pass
-        return None
-
-    def _extract_language(self, soup: BeautifulSoup) -> Optional[str]:
-        """Extract primary programming language."""
-        try:
-            lang_elem = soup.find("span", {"itemprop": "programmingLanguage"})
-            if lang_elem:
-                return lang_elem.get_text(strip=True)
-        except Exception:
-            pass
-        return None
-
-    def _extract_count(self, soup: BeautifulSoup, pattern: str) -> int:
-        """Extract count from GitHub UI."""
-        try:
-            links = soup.find_all("a")
-            for link in links:
-                if pattern in link.get("href", ""):
-                    count_text = link.get_text(strip=True).split()[0]
-                    return int(re.sub(r"\D", "", count_text)) or 0
-        except Exception:
-            pass
-        return 0
-
-    def _estimate_commit_frequency(self, soup: BeautifulSoup) -> str:
-        """Estimate commit frequency from available data."""
-        try:
-            # Look for commit history indicators
-            # This is simplified - in production you'd use GitHub API
-            return "unknown"
-        except Exception:
-            return "unknown"
 
     def _scrape_fallback_with_retry(
         self,
         github_url: str,
-        retries: int = 2,
-        backoff: float = 1.0,
+        *,
+        username: str,
+        retries: int = 1,
+        backoff: float = 0.5,
     ) -> Dict[str, Any]:
-        """
-        Try GitHub Repo Analyzer API as fallback with retry logic.
-
-        Args:
-            github_url: GitHub URL
-            retries: Number of retry attempts
-            backoff: Base delay in seconds between retries
-
-        Returns:
-            Data from fallback API or empty response
-        """
-        username = self._extract_username(github_url)
-        if not username:
-            return self._empty_response()
-
+        """Try GitHub Repo Analyzer API as fallback with bounded retry."""
         for attempt in range(retries + 1):
             try:
-                fallback_url = f"{self.fallback_api}api/v1/user/{username}"
+                fallback_url = f"{self.fallback_api}/api/v1/user/{username}"
                 response = requests.get(fallback_url, timeout=self.timeout)
 
                 if response.status_code == 200:
                     data = response.json()
-                    repos = data.get("repositories", [])
-                    if repos:
-                        logger.info(f"Fallback API succeeded for {username} on attempt {attempt + 1}")
-                        return {
-                            "username": username,
-                            "github_url": github_url,
-                            "repositories": repos,
-                            "source": "fallback_api",
-                            "profile_quality_score": self._score_profile(repos),
-                        }
+                    raw_repos = data.get("repositories", [])
+                    if isinstance(raw_repos, list) and raw_repos:
+                        repos = [
+                            {
+                                "name": r.get("name", "unknown"),
+                                "url": r.get("url") or f"https://github.com/{username}/{r.get('name', '')}",
+                                "description": r.get("description"),
+                                "language": r.get("language"),
+                                "stars": int(r.get("stars") or 0),
+                                "forks": int(r.get("forks") or 0),
+                                "readme_quality_score": float(r.get("readme_quality_score") or 60.0),
+                                "commit_frequency": str(r.get("commit_frequency") or "unknown"),
+                            }
+                            for r in raw_repos[:10]
+                            if isinstance(r, dict)
+                        ]
+                        if repos:
+                            logger.info("Fallback API succeeded for %s on attempt %d", username, attempt + 1)
+                            return self._build_success_response(
+                                username=username,
+                                github_url=github_url,
+                                email=None,
+                                repos=repos,
+                                source="fallback_api",
+                            )
 
-                logger.warning(f"Fallback API returned status {response.status_code} for {username} (attempt {attempt + 1})")
+                logger.warning("Fallback API returned status %s for %s (attempt %d)", response.status_code, username, attempt + 1)
 
             except requests.exceptions.Timeout:
-                logger.warning(f"Fallback API timeout for {username} (attempt {attempt + 1})")
+                logger.warning("Fallback API timeout for %s (attempt %d)", username, attempt + 1)
             except requests.exceptions.ConnectionError:
-                logger.warning(f"Fallback API connection error for {username} (attempt {attempt + 1})")
+                logger.warning("Fallback API connection error for %s (attempt %d)", username, attempt + 1)
             except Exception as e:
-                logger.warning(f"Fallback API error for {username}: {e} (attempt {attempt + 1})")
+                logger.warning("Fallback API error for %s: %s (attempt %d)", username, e, attempt + 1)
 
             if attempt < retries:
                 time.sleep(backoff * (attempt + 1))
 
-        return self._empty_response()
+        return self._empty_response(fallback_url=github_url)
 
     def _score_profile(self, repos: List[Dict[str, Any]]) -> float:
-        """
-        Score overall GitHub profile quality.
-        
-        Args:
-            repos: List of repository data
-            
-        Returns:
-            Profile quality score (0-100)
-        """
+        """Score overall GitHub profile quality (0-100) using diminishing returns on stars/forks."""
         if not repos:
             return 0.0
 
-        score = 0.0
-        
-        # Repo count (max 20 points)
         repo_count = len(repos)
-        score += min(repo_count * 2, 20)
-        
-        # Average stars (max 30 points)
-        avg_stars = sum(r.get("stars", 0) for r in repos) / repo_count if repo_count > 0 else 0
-        score += min(avg_stars / 10, 30)
-        
-        # README quality (max 30 points)
-        avg_readme = sum(r.get("readme_quality_score", 0) for r in repos) / repo_count if repo_count > 0 else 0
-        score += avg_readme * 0.3
-        
-        # Language diversity (max 20 points)
-        languages = set(r.get("language") for r in repos if r.get("language"))
-        score += min(len(languages) * 5, 20)
-        
+        score = min(repo_count * 4.0, 20.0)
+
+        avg_stars = sum(int(r.get("stars") or 0) for r in repos) / repo_count
+        score += min(math.log1p(avg_stars) * 6.0, 25.0)
+
+        avg_readme = sum(float(r.get("readme_quality_score") or 0.0) for r in repos) / repo_count
+        score += avg_readme * 0.35
+
+        languages = {r.get("language") for r in repos if r.get("language")}
+        score += min(len(languages) * 5.0, 20.0)
+
         return min(score, 100.0)
 
     def _is_valid_github_url(self, url: str) -> bool:
-        """Check if URL is a valid GitHub URL."""
         if not url:
             return False
         return "github.com/" in url.lower()
 
     def _extract_username(self, github_url: str) -> Optional[str]:
-        """Extract GitHub username from URL."""
         if not github_url:
             return None
         match = re.search(r"github\.com/([A-Za-z0-9_.-]+)", github_url, re.IGNORECASE)
@@ -471,11 +361,20 @@ class GitHubScraper:
             return validate_github_username(match.group(1))
         return None
 
-    def _empty_response(self) -> Dict[str, Any]:
-        """Return empty response structure."""
+    def _empty_response(
+        self,
+        *,
+        fallback_url: Optional[str] = None,
+        note: Optional[str] = None,
+        username: Optional[str] = None,
+    ) -> Dict[str, Any]:
         return {
-            "username": None,
+            "username": username,
             "repositories": [],
+            "primary_languages": [],
+            "project_descriptions": [],
             "source": None,
+            "fallback_url": fallback_url,
+            "note": note,
             "profile_quality_score": 0.0,
         }
